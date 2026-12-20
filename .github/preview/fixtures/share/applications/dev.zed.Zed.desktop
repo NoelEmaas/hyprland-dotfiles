@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Zed
+GenericName=Text Editor
+Comment=A high-performance, multiplayer code editor
+Exec=zeditor %U
+Icon=zed
+Terminal=false
+Keywords=code;editor;

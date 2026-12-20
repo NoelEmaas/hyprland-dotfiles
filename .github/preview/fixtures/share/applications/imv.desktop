@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=imv
+GenericName=Image viewer
+Comment=Image viewer for X11 and Wayland
+Exec=imv %F
+Icon=imv
+Terminal=false
+Keywords=photo;picture;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Foot
+GenericName=Terminal
+Comment=A wayland native terminal emulator
+Exec=foot
+Icon=foot
+Terminal=false
+Keywords=shell;prompt;command;commandline;

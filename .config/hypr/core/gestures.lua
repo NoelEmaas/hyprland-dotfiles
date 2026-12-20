@@ -1,0 +1,6 @@
+hl.gesture({ fingers = 3, direction = "left", action = function() hl.dispatch(hl.dsp.focus({ workspace = "r-1" })) end })
+hl.gesture({ fingers = 3, direction = "right", action = function() hl.dispatch(hl.dsp.focus({ workspace = "r+1" })) end })
+hl.gesture({ fingers = 4, direction = "left", action = function() hl.dispatch(hl.dsp.window.move({ workspace = "r-1" })) end })
+hl.gesture({ fingers = 4, direction = "right", action = function() hl.dispatch(hl.dsp.window.move({ workspace = "r+1" })) end })
+hl.gesture({ fingers = 4, direction = "up", action = function() hl.exec_cmd("qs ipc call panel toggle overview") end })
+hl.gesture({ fingers = 4, direction = "down", action = "fullscreen" })

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Spotify
+GenericName=Music Player
+Comment=Spotify streaming music client
+Exec=spotify %U
+Icon=spotify-client
+Terminal=false
+Keywords=music;player;

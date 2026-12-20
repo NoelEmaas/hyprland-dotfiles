@@ -1,0 +1,14 @@
+[Unit]
+Description=Quickshell desktop shell (bar, panels and lock screen)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+ExecStart=/usr/bin/qs
+Slice=session.slice
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=graphical-session.target

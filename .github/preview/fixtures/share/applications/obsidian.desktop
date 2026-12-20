@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Obsidian
+GenericName=Notes
+Comment=Obsidian
+Exec=obsidian %u
+Icon=obsidian
+Terminal=false
+Keywords=notes;markdown;

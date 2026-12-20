@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# usage: spotify-panel COMMAND [ARGS]  (preview fake: an invented library with generated covers, no network)
+import json, os, subprocess, sys, time
+
+COVERS = os.path.join(os.environ["XDG_CACHE_HOME"], "spotify-panel", "covers")
+
+STYLES = {
+    "sun": lambda a, b, c: ["gradient:%s-%s" % (a, b), "(", "-size", "300x300", "xc:none", "-fill", c,
+                            "-draw", "circle 150,165 150,95", ")", "-composite"],
+    "rings": lambda a, b, c: ["xc:" + a, "-fill", b, "-draw", "circle 150,150 150,40", "-fill", a,
+                              "-draw", "circle 150,150 150,70", "-fill", c, "-draw", "circle 150,150 150,100"],
+    "ridge": lambda a, b, c: ["gradient:%s-%s" % (a, b), "-fill", c + "50", "-draw", "polygon 0,300 300,80 300,300",
+                              "-fill", c + "30", "-draw", "polygon 0,300 300,170 300,300"],
+    "halo": lambda a, b, c: ["radial-gradient:%s-%s" % (a, b), "-fill", "none", "-stroke", c + "66", "-strokewidth", "6",
+                             "-draw", "circle 150,150 150,60", "-draw", "circle 150,150 150,110"],
+    "split": lambda a, b, c: ["xc:" + a, "-fill", b, "-draw", "polygon 0,300 300,0 300,300", "-fill", c,
+                              "-draw", "rectangle 60,60 120,120"],
+    "bars": lambda a, b, c: ["gradient:%s-%s" % (a, b), "-fill", c, "-draw", "rectangle 40,170 70,260",
+                             "-draw", "rectangle 100,110 130,260", "-draw", "rectangle 160,140 190,260",
+                             "-draw", "rectangle 220,80 250,260"],
+}
+
+ART = {
+    "lowtide": ("sun", "#FF8A5B", "#5B2A86", "#FFD27A"),
+    "drive": ("ridge", "#0F2027", "#2C5364", "#FFFFFF"),
+    "focus": ("rings", "#22223B", "#F2E9E4", "#C9ADA7"),
+    "sunday": ("sun", "#FBD786", "#F7797D", "#FFF6E0"),
+    "rain": ("halo", "#6DD5ED", "#2193B0", "#FFFFFF"),
+    "mix": ("split", "#1DB954", "#0B6B32", "#E8FFE8"),
+    "run": ("bars", "#F7971E", "#C0392B", "#FFF1D6"),
+    "kitchen": ("split", "#FF5F6D", "#FFC371", "#2D1B4E"),
+    "old": ("rings", "#3A2E39", "#F4D35E", "#EE964B"),
+    "velvet": ("halo", "#F7797D", "#6A3093", "#FFFFFF"),
+    "paper": ("ridge", "#E0EAFC", "#8E9EAB", "#3B4252"),
+    "copper": ("bars", "#283C86", "#45A247", "#DFF7E0"),
+    "moth": ("sun", "#141E30", "#243B55", "#E8D8B0"),
+}
+
+
+def cover(key):
+    path = os.path.join(COVERS, key + ".png")
+    if not os.path.exists(path):
+        os.makedirs(COVERS, exist_ok=True)
+        style, a, b, c = ART[key]
+        tmp = "%s.%d.png" % (path, os.getpid())
+        subprocess.run(["magick", "-size", "300x300"] + STYLES[style](a, b, c) + [tmp], check=True)
+        os.replace(tmp, path)
+    return path
+
+
+def playlist(ident, title, total, art, locked=False):
+    return {"kind": "playlist", "id": ident, "uri": "spotify:playlist:" + ident, "title": title,
+            "sub": "Made by Spotify" if locked else "%d songs" % total, "image": cover(art), "total": total, "locked": locked}
+
+
+def album(ident, title, artist, year, total, art):
+    return {"kind": "album", "id": ident, "uri": "spotify:album:" + ident, "title": title, "sub": artist, "year": year,
+            "image": cover(art), "total": total}
+
+
+def artist(ident, name, art):
+    return {"kind": "artist", "id": ident, "uri": "spotify:artist:" + ident, "title": name, "sub": "Artist", "image": cover(art)}
+
+
+def track(ident, title, who, seconds, art):
+    return {"kind": "track", "id": ident, "uri": "spotify:track:" + ident, "title": title, "sub": who, "image": cover(art),
+            "time": "%d:%02d" % divmod(seconds, 60), "playable": True}
+
+
+def liked():
+    return {"kind": "liked", "id": "liked", "uri": "", "title": "Liked Songs", "sub": "1,284 songs", "image": "", "total": 1284}
+
+
+def playlists():
+    return [
+        playlist("p1drive", "Late Night Drive", 64, "drive"),
+        playlist("p2focus", "Deep Focus Desk", 112, "focus"),
+        playlist("p3mix", "Daily Mix 1", 50, "mix", locked=True),
+        playlist("p4sunday", "Sunday Slowdown", 38, "sunday"),
+        playlist("p5rain", "Rainy Window", 51, "rain"),
+        playlist("p6run", "Run Club 170", 45, "run"),
+        playlist("p7kitchen", "Kitchen Disco", 73, "kitchen"),
+        playlist("p8old", "Old Favourites", 210, "old"),
+    ]
+
+
+LOWTIDE = [("Glass Harbor", 232), ("Signal Fires", 201), ("Undertow", 247), ("Low Tide Lights", 268),
+           ("Paper Lanterns", 189), ("Coastline FM", 223), ("Salt & Static", 254), ("Last Ferry", 301)]
+
+
+def tracks():
+    rows = [track("t%d" % i, name, "Night Tram", length, "lowtide") for i, (name, length) in enumerate(LOWTIDE)]
+    rows[2:2] = [track("v1", "Slow Bloom", "Velvet Static", 214, "velvet"),
+                 track("o1", "Orbit Song", "Ondine Park", 198, "paper"),
+                 track("c1", "Copper Mornings", "The Copper Hours", 236, "copper")]
+    return rows
+
+
+def home():
+    jump = [
+        album("a1lowtide", "Low Tide Lights", "Night Tram", "2025", 8, "lowtide"),
+        playlist("p1drive", "Late Night Drive", 64, "drive"),
+        artist("r1velvet", "Velvet Static", "velvet"),
+        liked(),
+        album("a2paper", "Paper Satellites", "Ondine Park", "2024", 11, "paper"),
+        album("a3moth", "Moth Season", "Harbour Lights Ensemble", "2023", 9, "moth"),
+    ]
+    return {"jump": jump, "playlists": [liked()] + playlists(), "counts": {"liked": 1284, "playlists": 18, "albums": 46},
+            "at": int(time.time())}
+
+
+def section(which):
+    if which == "playlists":
+        rows = [liked()] + playlists()
+        return {"section": which, "rows": rows, "total": 18, "offset": 0}
+    if which == "albums":
+        rows = [album("a1lowtide", "Low Tide Lights", "Night Tram", "2025", 8, "lowtide"),
+                album("a2paper", "Paper Satellites", "Ondine Park", "2024", 11, "paper"),
+                album("a3moth", "Moth Season", "Harbour Lights Ensemble", "2023", 9, "moth"),
+                album("a4copper", "Copper Mornings", "The Copper Hours", "2022", 10, "copper")]
+        return {"section": which, "rows": rows, "total": 46, "offset": 0}
+    rows = tracks()
+    return {"section": which, "rows": rows, "total": 1284 if which == "liked" else len(rows), "offset": 0}
+
+
+def opened(kind, ident):
+    rows = tracks()
+    for n, row in enumerate(rows, 1):
+        row["n"] = n
+    head = album("a1lowtide", "Low Tide Lights", "Night Tram", "2025", 8, "lowtide")
+    head.update({"label": "Album · 2025", "meta": "Night Tram · %d songs, 33 min" % len(rows)})
+    return {"head": head, "rows": rows, "context": "spotify:%s:%s" % (kind, ident)}
+
+
+def search(query):
+    return {"query": query, "scope": "all", "offset": 0, "groups": [
+        {"name": "Top result", "kind": "top", "rows": [artist("r2tram", "Night Tram", "lowtide")]},
+        {"name": "Songs", "kind": "track", "rows": tracks()[:5], "more": True},
+        {"name": "Albums", "kind": "album", "rows": [album("a1lowtide", "Low Tide Lights", "Night Tram", "2025", 8, "lowtide")]},
+    ]}
+
+
+def now():
+    return {"active": True, "playing": True, "progress": 87000, "at": int(time.time() * 1000), "shuffle": True,
+            "repeat": "off", "context": "spotify:album:a1lowtide",
+            "item": {"uri": "spotify:track:t0", "title": "Glass Harbor", "sub": "Night Tram · Low Tide Lights",
+                     "image": cover("lowtide"), "duration": 232000},
+            "device": {"id": "dev1", "name": "Workstation", "type": "Computer", "volume": 72}}
+
+
+def devices():
+    return {"devices": [
+        {"id": "dev1", "name": "Workstation", "type": "Computer", "active": True, "local": True, "restricted": False},
+        {"id": "dev2", "name": "Living Room", "type": "Speaker", "active": False, "local": False, "restricted": False},
+        {"id": "dev3", "name": "Alex’s Phone", "type": "Smartphone", "active": False, "local": False, "restricted": False},
+    ]}
+
+
+def status():
+    return {"client_id": True, "signed_in": True, "name": "Alex", "start_on": "this-pc",
+            "redirect": "http://127.0.0.1:8898/callback", "dashboard": "https://developer.spotify.com/dashboard"}
+
+
+def main(argv):
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
+    if command in ("status", "setup"):
+        result = status()
+    elif command == "home":
+        result = home()
+    elif command == "section":
+        result = section(args[0] if args else "liked")
+    elif command == "open":
+        result = opened(args[0] if args else "album", args[1] if len(args) > 1 else "a1lowtide")
+    elif command == "search":
+        result = search(args[0] if args else "")
+    elif command == "now":
+        result = now()
+    elif command == "devices":
+        result = devices()
+    else:
+        result = {"ok": True}
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

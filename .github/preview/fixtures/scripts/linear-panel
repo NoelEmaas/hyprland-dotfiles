@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# usage: linear-panel serve  (preview fake: answers the panel with an invented workspace)
+import json, os, subprocess, sys, time, uuid
+
+CACHE = os.path.join(os.environ["XDG_CACHE_HOME"], "linear-panel")
+NOW = time.time()
+
+
+def ident(name):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "preview/linear/" + name))
+
+
+def iso(hours_ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - hours_ago * 3600))
+
+
+def day(offset):
+    return time.strftime("%Y-%m-%d", time.localtime(NOW + offset * 86400))
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def avatar(key, start, end):
+    path = os.path.join(CACHE, "people", key + ".png")
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        subprocess.run(["magick", "-size", "96x96", "radial-gradient:%s-%s" % (start, end), "-fill", "#FFFFFFCC",
+                        "-draw", "circle 48,38 48,20", "-draw", "ellipse 48,92 30,26 180,360", path + ".tmp.png"], check=True)
+        os.replace(path + ".tmp.png", path)
+    return path
+
+
+PEOPLE = {
+    "alex": ("Alex", "Alex Rivera", "#7aa2f7", "#3d59a1"),
+    "mira": ("Mira", "Mira Okonkwo-Hale", "#f6a86b", "#c2456e"),
+    "tobias": ("Tobias", "Tobias Lindqvarn", "#7dd3a8", "#2f7a6b"),
+    "priya": ("Priya", "Priya Ramaswell", "#c49bf2", "#6a3fb0"),
+    "jonah": ("Jonah", "Jonah Brightwater", "#f2d16b", "#b7762f"),
+}
+
+
+def people():
+    return {ident(k): {"name": v[0], "full": v[1], "photo": avatar(k, v[2], v[3])} for k, v in PEOPLE.items()}
+
+
+TEAM = ident("team/platform")
+TEAMS = [
+    {"id": TEAM, "key": "PLT", "name": "Platform", "color": "#5E6AD2", "member": True, "cycles": True},
+    {"id": ident("team/web"), "key": "WEB", "name": "Web", "color": "#26B5CE", "member": True, "cycles": True},
+    {"id": ident("team/design"), "key": "DES", "name": "Design", "color": "#F2994A", "member": False, "cycles": False},
+]
+STATES = [
+    {"id": ident("state/backlog"), "name": "Backlog", "type": "backlog", "color": "#BEC2C8", "pos": 0},
+    {"id": ident("state/todo"), "name": "Todo", "type": "unstarted", "color": "#E2E2E2", "pos": 1},
+    {"id": ident("state/progress"), "name": "In Progress", "type": "started", "color": "#F2C94C", "pos": 2},
+    {"id": ident("state/review"), "name": "In Review", "type": "started", "color": "#4CB782", "pos": 3},
+    {"id": ident("state/done"), "name": "Done", "type": "completed", "color": "#5E6AD2", "pos": 4},
+    {"id": ident("state/canceled"), "name": "Canceled", "type": "canceled", "color": "#95A2B3", "pos": 5},
+]
+PROJECTS = [
+    {"id": ident("project/api"), "name": "Public API v3", "color": "#5E6AD2", "progress": 0.64, "health": "onTrack",
+     "target": day(24), "url": "https://linear.app/brightfold/project/public-api-v3", "status": "started"},
+    {"id": ident("project/edge"), "name": "Edge hardening", "color": "#EB5757", "progress": 0.38, "health": "atRisk",
+     "target": day(11), "url": "https://linear.app/brightfold/project/edge-hardening", "status": "started"},
+    {"id": ident("project/observe"), "name": "Observability", "color": "#4CB782", "progress": 0.22, "health": "onTrack",
+     "target": day(45), "url": "https://linear.app/brightfold/project/observability", "status": "started"},
+]
+CYCLE = {"id": ident("cycle/31"), "number": 31, "name": "", "starts": iso(24 * 9), "ends": iso(-24 * 4.5), "progress": 0.62}
+LABELS = {
+    "bug": {"name": "Bug", "color": "#EB5757"}, "api": {"name": "API", "color": "#5E6AD2"},
+    "infra": {"name": "Infra", "color": "#26B5CE"}, "security": {"name": "Security", "color": "#F2994A"},
+    "docs": {"name": "Docs", "color": "#95A2B3"}, "perf": {"name": "Performance", "color": "#4CB782"},
+}
+ISSUES = [
+    (412, "Rate-limit the public export endpoint", 1, "todo", "alex", "api", ["bug", "api"], 3, 2),
+    (430, "Cache team permissions for the length of a request", 3, "todo", "alex", "api", ["perf"], 2, None),
+    (405, "Flaky integration test in billing webhooks", 2, "todo", "tobias", None, ["bug"], 1, None),
+    (423, "Document the new webhook signing scheme", 4, "todo", "priya", "api", ["docs"], 1, None),
+    (426, "Retry policy for the outbound email provider", 0, "todo", None, None, ["infra"], None, None),
+    (418, "Move session storage to the new Redis cluster", 2, "progress", "alex", "edge", ["infra"], 5, 6),
+    (421, "Trace background jobs with OpenTelemetry", 3, "progress", "jonah", "observe", ["infra", "perf"], 3, None),
+    (387, "Drop TLS 1.1 on the edge proxies", 2, "review", "mira", "edge", ["security"], 2, 1),
+    (399, "Paginate audit log responses", 3, "review", "alex", "api", ["api"], 2, None),
+]
+
+
+def issue(n, title, p, state, who, proj, labels, est, due):
+    key = "PLT-%d" % n
+    slug = "-".join(title.lower().replace(",", "").split()[:6])
+    return {"id": ident("issue/%d" % n), "key": key, "title": title, "p": p, "est": est,
+            "due": day(due) if due is not None else "", "url": "https://linear.app/brightfold/issue/%s/%s" % (key, slug),
+            "branch": "alex/plt-%d-%s" % (n, slug), "so": n, "created": iso(24 * 12), "upd": iso(n % 7 + 1), "done": "",
+            "team": TEAM, "st": ident("state/" + state), "who": ident(who) if who else "", "by": ident("mira"),
+            "proj": ident("project/" + proj) if proj else "", "cyc": CYCLE["id"], "cycN": CYCLE["number"],
+            "parent": "", "labels": [LABELS[l] for l in labels]}
+
+
+def issues():
+    return [issue(*row) for row in ISSUES]
+
+
+def meta():
+    return {TEAM: {"at": NOW, "key": "PLT", "states": STATES, "projects": PROJECTS, "cycles": True, "cycle": CYCLE}}
+
+
+def note(n, kind, words, who, key, title, hours, text, extra=None):
+    item = {"id": ident("note/%d" % n), "type": kind, "words": words, "who": ident(who), "at": iso(hours), "upd": iso(hours),
+            "read": False, "gone": False, "snoozed": "", "key": key, "title": title, "team": TEAM, "p": 2, "stType": "started",
+            "issue": ident("issue/" + key.split("-")[-1]) if key else None,
+            "url": "https://linear.app/brightfold/issue/" + key if key else "https://linear.app/brightfold/project/edge-hardening"}
+    if text:
+        item["note"] = text
+    item.update(extra or {})
+    return item
+
+
+def inbox():
+    return [
+        note(1, "issueNewComment", "commented on", "mira", "PLT-387", "Drop TLS 1.1 on the edge proxies", 0.4,
+             "“Staging looks clean after the cipher change, ready when you are”"),
+        note(2, "issueAssignedToYou", "assigned you", "tobias", "PLT-430", "Cache team permissions for the length of a request", 2, ""),
+        note(3, "projectUpdateCreated", "posted an update to", "jonah", "", "Edge hardening", 5,
+             "At risk · Load balancer swap slipped a week", {"project": True, "issue": None}),
+        note(4, "issueStatusChanged", "moved", "priya", "PLT-399", "Paginate audit log responses", 26, "now In Review"),
+    ]
+
+
+DESCRIPTION = [
+    {"t": "p", "text": "Large workspaces can trigger dozens of full exports in a minute from the public API, which saturates "
+                       "the export workers and delays everyone else’s jobs."},
+    {"t": "h", "level": 3, "text": "Proposal"},
+    {"t": "li", "depth": 0, "mark": "•", "text": "Token bucket per workspace: 10 exports per hour, bursts of 3"},
+    {"t": "li", "depth": 0, "mark": "•", "text": "Return 429 with Retry-After and the remaining allowance in headers"},
+    {"t": "li", "depth": 0, "mark": "•", "text": "Admins can raise the limit from the workspace settings"},
+    {"t": "code", "text": "X-RateLimit-Remaining: 2\nRetry-After: 1260"},
+    {"t": "p", "text": "Rollout behind the export_limits flag, starting with internal workspaces."},
+]
+
+
+def detail(iid):
+    base = {"ev": "detail", "id": iid, "blocks": [], "summary": "", "kids": [], "prs": [], "comments": 0, "more": False, "last": None}
+    if iid == ident("issue/412"):
+        base.update({
+            "blocks": DESCRIPTION, "summary": "2 paragraphs · a list · code",
+            "kids": [
+                {"id": ident("issue/413"), "key": "PLT-413", "title": "Token bucket store in Redis", "stType": "completed",
+                 "stName": "Done", "who": ident("alex")},
+                {"id": ident("issue/414"), "key": "PLT-414", "title": "Rate-limit headers on export responses", "stType": "started",
+                 "stName": "In Progress", "who": ident("tobias")},
+                {"id": ident("issue/415"), "key": "PLT-415", "title": "Limit override in workspace settings", "stType": "unstarted",
+                 "stName": "Todo", "who": ident("priya")},
+            ],
+            "prs": [{"title": "Per-workspace export rate limits", "sub": "brightfold/api #2381 · open · 2 checks running",
+                     "url": "https://github.com/brightfold/api/pull/2381"}],
+            "comments": 4,
+            "last": {"who": ident("mira"), "at": iso(1.5),
+                     "text": "Support asked whether the limit counts scheduled exports too. I’d leave those out for now and revisit once we see the numbers."},
+        })
+    elif iid:
+        base.update({"blocks": [{"t": "p", "text": "Details are in the linked project brief."}], "summary": "1 paragraph"})
+    base["people"] = people()
+    return base
+
+
+def emit_all():
+    crowd = people()
+    out({"ev": "team", "team": TEAM})
+    out({"ev": "list", "team": TEAM, "issues": issues(), "meta": meta(), "people": crowd, "at": NOW})
+    out({"ev": "inbox", "items": inbox(), "people": crowd})
+    out({"ev": "synced", "at": NOW, "limits": {}})
+
+
+def handle(msg):
+    op = msg.get("op")
+    if op in ("open", "team", "refresh"):
+        emit_all()
+    elif op == "issue":
+        if msg.get("id"):
+            out(detail(msg["id"]))
+    elif op == "image":
+        out({"ev": "image", "url": msg.get("url", ""), "path": ""})
+    elif op in ("set", "read", "snooze"):
+        out({"ev": "done", "op": op, "ok": True, "id": msg.get("id", ""), "msg": ""})
+    elif op == "search":
+        out({"ev": "found", "q": msg.get("q", ""), "issues": [], "people": people()})
+
+
+def serve():
+    out({"ev": "hello", "key": True})
+    out({"ev": "me", "id": ident("alex"), "org": "Brightfold", "orgKey": "brightfold", "teams": TEAMS, "people": people()})
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, dict):
+            handle(msg)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["serve"]:
+        serve()
+    else:
+        sys.exit("usage: linear-panel serve")

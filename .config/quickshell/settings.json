@@ -1,0 +1,11 @@
+{
+  "animations": true,
+  "terminal": "foot",
+  "browser": "xdg-open",
+  "workspaces": 5,
+  "bar": {
+    "left": ["logo", "workspaces", "app"],
+    "center": ["music", "clock", "weather"],
+    "right": ["audio", "monitor", "network", "bluetooth", "bell", "power", "profile"]
+  }
+}

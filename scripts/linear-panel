@@ -1,0 +1,1187 @@
+#!/usr/bin/env python3
+import functools
+import hashlib
+import http.client
+import json
+import os
+import queue
+import re
+import shutil
+import sys
+import threading
+import time
+import urllib.parse
+import zlib
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import panel
+from panel import PanelError, download_image, read_json, remove_quietly, settings, write_private, xdg
+
+HOST = "api.linear.app"
+UPLOADS_HOST = "uploads.linear.app"
+USER_AGENT = "linear-panel"
+STATE = os.path.join(xdg("XDG_STATE_HOME", ".local/state"), "linear-panel")
+CACHE = os.path.join(xdg("XDG_CACHE_HOME", ".cache"), "linear-panel")
+KEY_FILE = os.path.join(STATE, "key")
+ME_FILE = os.path.join(CACHE, "me.json")
+META_FILE = os.path.join(CACHE, "meta.json")
+INBOX_FILE = os.path.join(CACHE, "inbox.json")
+PEOPLE_FILE = os.path.join(CACHE, "people.json")
+KEY_RE = re.compile(r"^lin_api_[A-Za-z0-9]{20,100}$")
+ID_RE = re.compile(r"^[0-9a-f-]{36}$")
+COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+ISSUE_NUMBER_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9]*-)?(\d{1,7})")
+PULL_REQUEST_RE = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/\d+")
+NEUTRAL_COLOR = "#8E8E96"
+
+FAST, SLOW, IDLE_AFTER = 5, 15, 120
+META_EVERY, FULL_EVERY, DETAIL_EVERY = 300, 900, 30
+OPEN_TYPES = ("unstarted", "started")
+STATE_ORDER = ("triage", "backlog", "unstarted", "started", "completed", "canceled")
+USAGE = """usage: linear-panel serve | key | forget | usage
+
+  serve    talk to the Linear panel over stdin and stdout
+  key      read a personal API key on stdin, check it and keep it
+  forget   remove the key and the cache
+  usage    print what is left of this hour's API allowance"""
+MAX_ISSUES = 1500
+DELTA_PAGE = 25
+MAX_BODY = 20 * 1024 * 1024
+PHOTO_CAP = 3 * 1024 * 1024
+IMAGE_CAP = 10 * 1024 * 1024
+PHOTO_BUDGET = 8
+META_TEAMS = 12
+DETAILS_KEPT = 30
+INBOX_KEPT = 120
+INBOX_SHOWN = 60
+LONGEST_WAIT = 3600
+RATE_LIMIT_PAUSE = 300
+MARKDOWN_LINES = 800
+MARKDOWN_BLOCKS = 300
+IMAGES_PER_LINE = 6
+emit = functools.partial(panel.out, separators=(",", ":"))
+
+
+def clean(text, limit=300):
+    return panel.clean(text, limit, panel.CTRL_TEXT)
+
+
+def squash(name):
+    return re.sub(r"[^0-9a-z]", "", (name or "").lower())
+
+
+def iso(moment):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(moment))
+
+
+def tomorrow_morning():
+    today = time.localtime()
+    return time.mktime((today.tm_year, today.tm_mon, today.tm_mday + 1, 9, 0, 0, 0, 0, -1))
+
+
+def nested(data, *keys):
+    for key in keys:
+        data = (data or {}).get(key)
+    return data
+
+
+def nodes_of(data, *keys):
+    return nested(data, *keys, "nodes") or []
+
+
+def configured_statuses():
+    names = settings("linear").get("statuses")
+    return [clean(name, 60) for name in names if isinstance(name, str)][:30] if isinstance(names, list) else []
+
+
+def read_key():
+    try:
+        with open(KEY_FILE) as handle:
+            key = handle.read().strip()
+        return key if KEY_RE.match(key) else ""
+    except OSError:
+        return ""
+
+
+def unreadable(status):
+    return PanelError("Linear sent something unreadable (%d)" % status)
+
+
+def refused_key():
+    return PanelError("Linear refused the API key; paste a new one", "auth")
+
+
+def gunzip(raw, status):
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        data = stream.decompress(raw, MAX_BODY + 1)
+    except zlib.error:
+        raise unreadable(status)
+    if len(data) > MAX_BODY:
+        raise PanelError("Linear sent too much")
+    if not stream.eof:
+        raise unreadable(status)
+    return data
+
+
+LIMIT_HEADERS = (("req", "X-RateLimit-Requests-Remaining"), ("reqMax", "X-RateLimit-Requests-Limit"),
+                 ("reqReset", "X-RateLimit-Requests-Reset"), ("cx", "X-RateLimit-Complexity-Remaining"),
+                 ("cxMax", "X-RateLimit-Complexity-Limit"), ("cxReset", "X-RateLimit-Complexity-Reset"),
+                 ("cost", "X-Complexity"))
+
+
+def header_number(response, name):
+    try:
+        return float(response.getheader(name))
+    except (TypeError, ValueError):
+        return None
+
+
+class Api:
+    def __init__(self, key):
+        self.key = key
+        self.conn = None
+        self.limits = {}
+        self.paused_until = 0
+
+    def connection(self):
+        if self.conn is None:
+            self.conn = http.client.HTTPSConnection(HOST, timeout=25)
+        return self.conn
+
+    def until(self):
+        return time.strftime("%H:%M", time.localtime(self.paused_until))
+
+    def query(self, query, variables=None):
+        if time.time() < self.paused_until:
+            raise PanelError("Linear asked for a pause until %s" % self.until(), wait=self.paused_until - time.time())
+        body = json.dumps({"query": query, "variables": variables or {}}).encode()
+        response, raw = self.post(body)
+        if len(raw) > MAX_BODY:
+            raise PanelError("Linear sent too much")
+        if response.getheader("Content-Encoding") == "gzip":
+            raw = gunzip(raw, response.status)
+        self.read_limits(response)
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            raise unreadable(response.status)
+        self.check_errors(data, response.status)
+        if response.status == 401:
+            raise refused_key()
+        if response.status >= 500:
+            raise PanelError("Linear is having trouble (%d)" % response.status)
+        return data.get("data") or {}
+
+    def post(self, body):
+        headers = {"Content-Type": "application/json", "Authorization": self.key, "Accept-Encoding": "gzip",
+                   "User-Agent": USER_AGENT}
+        for attempt in (0, 1):
+            try:
+                connection = self.connection()
+                connection.request("POST", "/graphql", body, headers)
+                response = connection.getresponse()
+                return response, response.read(MAX_BODY + 1)
+            except (OSError, http.client.HTTPException):
+                if self.conn:
+                    self.conn.close()
+                self.conn = None
+                if attempt:
+                    raise PanelError("Couldn’t reach Linear")
+
+    def check_errors(self, data, status):
+        errors = data.get("errors") or []
+        if not errors:
+            return
+        error = errors[0] or {}
+        code = nested(error, "extensions", "code") or ""
+        if code == "RATELIMITED":
+            raise self.rate_limited()
+        if code in ("AUTHENTICATION_ERROR", "FORBIDDEN") or status == 401:
+            raise refused_key()
+        if not data.get("data"):
+            raise PanelError(clean(error.get("message") or "Linear refused the request", 160))
+
+    def rate_limited(self):
+        resets = [value for value in (self.limits.get("reqReset"), self.limits.get("cxReset")) if value and value > time.time()]
+        self.paused_until = max(resets) if resets else time.time() + RATE_LIMIT_PAUSE
+        return PanelError("Linear’s hourly limit is used up; trying again at %s" % self.until(),
+                         wait=self.paused_until - time.time())
+
+    def read_limits(self, response):
+        for name, header in LIMIT_HEADERS:
+            value = header_number(response, header)
+            if value is not None:
+                self.limits[name] = value / 1000.0 if name.endswith("Reset") and value > 1e11 else value
+
+    def tight(self):
+        limits = self.limits
+        return ((limits.get("reqMax") and limits.get("req", 1e9) < limits["reqMax"] / 5)
+                or (limits.get("cxMax") and limits.get("cx", 1e12) < limits["cxMax"] / 5))
+
+
+USER = "id name displayName avatarUrl"
+ISSUE = """id identifier title priority estimate dueDate url branchName sortOrder createdAt updatedAt
+  completedAt canceledAt archivedAt trashed team{id} state{id} assignee{%s} creator{id}
+  project{id} cycle{id number} parent{identifier} labels(first:6){nodes{name color}}""" % USER
+
+ME_Q = """query{ viewer{ %s } organization{ urlKey name }
+  teams(first:100){ nodes{ id key name color private cyclesEnabled } }
+  myTeams: viewer{ teams(first:100){ nodes{ id } } } }""" % USER
+
+META_Q = """query($id:String!){ team(id:$id){ id key name cyclesEnabled
+  activeCycle{ id number name startsAt endsAt progress }
+  states(first:40){ nodes{ id name type color position } }
+  projects(first:60){ nodes{ id name color progress health targetDate url status{ type } } } } }"""
+
+ISSUES_Q = """query($f:IssueFilter!,$after:String){ issues(first:100, after:$after, filter:$f){
+  pageInfo{ hasNextPage endCursor } nodes{ %s } } }""" % ISSUE
+
+NOTE = """id type readAt snoozedUntilAt createdAt updatedAt archivedAt actor{ %s }
+  ... on IssueNotification{ issue{ id identifier title url priority team{ id key } state{ name type } } comment{ body } }
+  ... on ProjectNotification{ project{ id name url health } projectUpdate{ body health } }""" % USER
+
+INBOX_Q = """query{ notifications(first:50, includeArchived:false){ nodes{ %s } } }""" % NOTE
+
+DELTA_Q = """query($f:IssueFilter!,$g:IssueFilter!,$h:IssueFilter!,$nf:NotificationFilter!){
+  issues(first:%d, filter:$f, includeArchived:true, orderBy:updatedAt){ pageInfo{ hasNextPage } nodes{ %s } }
+  gone: issues(first:50, filter:$g, includeArchived:true, orderBy:updatedAt){ pageInfo{ hasNextPage } nodes{ id updatedAt } }
+  binned: issues(first:50, filter:$h, includeArchived:true){ pageInfo{ hasNextPage } nodes{ id archivedAt } }
+  notifications(first:20, filter:$nf, includeArchived:true, orderBy:updatedAt){ nodes{ %s } } }""" % (DELTA_PAGE, ISSUE, NOTE)
+
+SEARCH_Q = """query($f:IssueFilter!){ issues(first:25, filter:$f, orderBy:updatedAt){ nodes{ %s } } }""" % ISSUE
+
+DETAIL_Q = """query($id:String!){ issue(id:$id){ id updatedAt description
+  children(first:25){ nodes{ id identifier title state{ name type } assignee{ %s } } }
+  comments(first:30){ nodes{ id body createdAt user{ %s } } }
+  attachments(first:10){ nodes{ id title subtitle url sourceType } } } }""" % (USER, USER)
+
+UPDATE_M = """mutation($id:String!,$input:IssueUpdateInput!){ issueUpdate(id:$id, input:$input){ success issue{ %s } } }""" % ISSUE
+NOTE_M = """mutation($id:String!,$input:NotificationUpdateInput!){ notificationUpdate(id:$id, input:$input){ success } }"""
+CHECK_Q = "query{ viewer{ id } }"
+
+
+def url_hash(url, length=None):
+    return hashlib.sha1(url.encode()).hexdigest()[:length]
+
+
+def fetch_image(url, path, cap, key=None):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            return False
+        secret = {"Authorization": key} if key and parts.hostname == UPLOADS_HOST else None
+        return download_image(url, path, cap, timeout=20, headers={"User-Agent": USER_AGENT}, secret_headers=secret,
+                              min_size=20, private=True)
+    except Exception:
+        return False
+
+
+class People:
+    def __init__(self):
+        self.known = read_json(PEOPLE_FILE, {})
+        self.wanted = {}
+        self.dirty = False
+
+    def see(self, user):
+        if not user or not ID_RE.match(str(user.get("id") or "")):
+            return ""
+        user_id = user["id"]
+        name = clean(user.get("displayName") or user.get("name"), 60)
+        full = clean(user.get("name"), 80)
+        url = str(user.get("avatarUrl") or "")
+        current = self.known.get(user_id) or {}
+        if current.get("name") != name or current.get("full") != full or current.get("url") != url:
+            current = dict(current, name=name, full=full, url=url)
+            self.known[user_id] = current
+            self.dirty = True
+        if url.startswith("https://") and not current.get("photo", "").endswith(url_hash(url, 12) + ".img"):
+            self.wanted[user_id] = url
+        return user_id
+
+    def fetch_photos(self, budget=PHOTO_BUDGET):
+        changed = False
+        for user_id in list(self.wanted)[:budget]:
+            url = self.wanted.pop(user_id)
+            path = os.path.join(CACHE, "people", "%s-%s.img" % (user_id, url_hash(url, 12)))
+            if fetch_image(url, path, PHOTO_CAP):
+                old = self.known[user_id].get("photo")
+                if old and old != path:
+                    remove_quietly(old)
+                self.known[user_id]["photo"] = path
+                changed = self.dirty = True
+        return changed
+
+    def save(self):
+        if self.dirty:
+            write_private(PEOPLE_FILE, json.dumps(self.known))
+            self.dirty = False
+
+    def public(self):
+        return {user_id: {"name": person.get("name", ""), "full": person.get("full", ""), "photo": person.get("photo", "")}
+                for user_id, person in self.known.items()}
+
+
+def color(value):
+    value = str(value or "")
+    return value if COLOR_RE.fullmatch(value) else NEUTRAL_COLOR
+
+
+def shape_issue(node, people):
+    labels = [{"name": clean(label.get("name"), 40), "color": color(label.get("color"))} for label in nodes_of(node, "labels")[:6]]
+    return {
+        "id": node["id"], "key": clean(node.get("identifier"), 20), "title": clean(node.get("title"), 300),
+        "p": int(node.get("priority") or 0), "est": node.get("estimate"), "due": clean(node.get("dueDate"), 10),
+        "url": clean(node.get("url"), 300), "branch": clean(node.get("branchName"), 200), "so": node.get("sortOrder") or 0,
+        "created": node.get("createdAt") or "", "upd": node.get("updatedAt") or "",
+        "done": node.get("completedAt") or node.get("canceledAt") or "",
+        "team": nested(node, "team", "id") or "", "st": nested(node, "state", "id") or "",
+        "who": people.see(node.get("assignee")), "by": nested(node, "creator", "id") or "",
+        "proj": nested(node, "project", "id") or "",
+        "cyc": nested(node, "cycle", "id") or "", "cycN": int(nested(node, "cycle", "number") or 0),
+        "parent": clean(nested(node, "parent", "identifier"), 20), "labels": labels,
+    }
+
+
+NOTE_WORDS = {
+    "issueAssignedToYou": "assigned you", "issueUnassignedFromYou": "unassigned you from",
+    "issueMention": "mentioned you in", "issueCommentMention": "mentioned you on", "issueNewComment": "commented on",
+    "issueCommentReaction": "reacted to your comment on", "issueEmojiReaction": "reacted to",
+    "issueStatusChanged": "moved", "issueCreated": "created", "issuePriorityUrgent": "marked urgent",
+    "issueDue": "is due:", "issueSubscribed": "subscribed you to", "issueBlocking": "is blocking",
+    "issueUnblocked": "unblocked", "issueReminder": "reminder:", "projectUpdateCreated": "posted an update to",
+    "projectUpdateMentionPrompt": "mentioned you in", "projectUpdatePrompt": "asks for an update on",
+}
+HEALTH_WORDS = {"onTrack": "On track", "atRisk": "At risk", "offTrack": "Off track"}
+
+
+def plain_line(markdown, limit=180):
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[image]", markdown or "")
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[*_`#>]+", "", text)
+    return clean(" ".join(text.split()), limit)
+
+
+def note_words(kind):
+    spoken = re.sub(r"([A-Z])", r" \1", re.sub(r"^(issue|project)", "", kind)).strip().lower()
+    return NOTE_WORDS.get(kind) or spoken or "updated"
+
+
+def issue_note_fields(node, issue, kind):
+    state = issue.get("state") or {}
+    fields = {"issue": issue.get("id"), "key": clean(issue.get("identifier"), 20), "title": clean(issue.get("title"), 200),
+              "url": clean(issue.get("url"), 300), "team": nested(issue, "team", "id") or "",
+              "p": int(issue.get("priority") or 0), "stType": clean(state.get("type"), 20)}
+    if node.get("comment"):
+        fields["note"] = "“" + plain_line(node["comment"].get("body"), 160) + "”"
+    elif kind == "issueStatusChanged":
+        fields["note"] = "now " + clean(state.get("name"), 40)
+    return fields
+
+
+def project_note_fields(node, project):
+    update = node.get("projectUpdate") or {}
+    health = HEALTH_WORDS.get(update.get("health") or project.get("health"), "")
+    return {"key": "", "title": clean(project.get("name"), 120), "url": clean(project.get("url"), 300), "project": True,
+            "note": " · ".join(part for part in (health, plain_line(update.get("body"), 140)) if part)}
+
+
+def shape_note(node, people):
+    actor = people.see(node.get("actor"))
+    issue, project = node.get("issue"), node.get("project")
+    kind = clean(node.get("type"), 60)
+    note = {"id": node["id"], "type": kind, "words": note_words(kind), "who": actor, "at": node.get("createdAt") or "",
+            "upd": node.get("updatedAt") or "", "read": bool(node.get("readAt")), "gone": bool(node.get("archivedAt")),
+            "snoozed": node.get("snoozedUntilAt") or ""}
+    if issue:
+        note.update(issue_note_fields(node, issue, kind))
+    elif project:
+        note.update(project_note_fields(node, project))
+    else:
+        return None
+    return note
+
+
+IMG_RE = re.compile(r"!\[([^\]]*)\]\((https://[^)\s]+)[^)]*\)")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+LIST_RE = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$")
+RULE_RE = re.compile(r"[-*_]{3,}")
+TABLE_RULE_RE = re.compile(r"[|:\-\s]+")
+
+
+def inline(text):
+    text = re.sub(r"\[([^\]]*)\]\((?:[^)]*)\)", r"\1", text)
+    text = re.sub(r"<[^>\n]{1,80}>", "", text)
+    text = re.sub(r"(\*\*|__)(.+?)\1", r"\2", text)
+    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"\1", text)
+    text = re.sub(r"~~(.+?)~~", r"\1", text)
+    text = text.replace("\\", "")
+    return clean(text, 4000)
+
+
+def list_mark(marker, box):
+    if box:
+        return "☑" if box.strip()[1] in "xX" else "☐"
+    return marker if marker[0].isdigit() else "•"
+
+
+class Markdown:
+    def __init__(self):
+        self.blocks = []
+        self.paragraph = []
+        self.code = None
+        self.readers = (self.fence, self.blank, self.images, self.heading, self.list_item, self.quote, self.rule,
+                        self.table)
+
+    def read(self, text):
+        for raw in (text or "").replace("\r", "").split("\n")[:MARKDOWN_LINES]:
+            self.line(raw.rstrip())
+        if self.code:
+            self.add_code()
+        self.flush()
+        return [block for block in self.blocks if block.get("text") or block["t"] == "img"][:MARKDOWN_BLOCKS]
+
+    def line(self, line):
+        if self.code is not None:
+            self.code_line(line)
+            return
+        stripped = line.strip()
+        if not any(reader(line, stripped) for reader in self.readers):
+            self.paragraph.append(stripped)
+
+    def flush(self):
+        if self.paragraph:
+            self.blocks.append({"t": "p", "text": inline(" ".join(self.paragraph))})
+            self.paragraph.clear()
+
+    def add_code(self):
+        self.blocks.append({"t": "code", "text": clean("\n".join(self.code), 4000)})
+        self.code = None
+
+    def code_line(self, line):
+        if line.strip().startswith("```"):
+            self.add_code()
+        else:
+            self.code.append(panel.CTRL_TEXT.sub(" ", line)[:300])
+
+    def fence(self, line, stripped):
+        if not stripped.startswith("```"):
+            return False
+        self.flush()
+        self.code = []
+        return True
+
+    def blank(self, line, stripped):
+        if stripped:
+            return False
+        self.flush()
+        return True
+
+    def images(self, line, stripped):
+        found = IMG_RE.findall(stripped)
+        if not found:
+            return False
+        self.flush()
+        rest = IMG_RE.sub("", stripped).strip()
+        if rest:
+            self.blocks.append({"t": "p", "text": inline(rest)})
+        for alt, url in found[:IMAGES_PER_LINE]:
+            self.blocks.append({"t": "img", "url": url, "alt": clean(alt, 80)})
+        return True
+
+    def heading(self, line, stripped):
+        match = HEADING_RE.match(stripped)
+        if not match:
+            return False
+        self.flush()
+        self.blocks.append({"t": "h", "level": len(match.group(1)), "text": inline(match.group(2))})
+        return True
+
+    def list_item(self, line, stripped):
+        match = LIST_RE.match(line)
+        if not match:
+            return False
+        self.flush()
+        indent, marker, box, text = match.groups()
+        self.blocks.append({"t": "li", "depth": min(3, len(indent.replace("\t", "  ")) // 2),
+                            "mark": list_mark(marker, box), "text": inline(text)})
+        return True
+
+    def quote(self, line, stripped):
+        if not stripped.startswith(">"):
+            return False
+        self.flush()
+        self.blocks.append({"t": "q", "text": inline(stripped.lstrip("> "))})
+        return True
+
+    def rule(self, line, stripped):
+        if not RULE_RE.fullmatch(stripped):
+            return False
+        self.flush()
+        return True
+
+    def table(self, line, stripped):
+        if not (stripped.startswith("|") and stripped.endswith("|")):
+            return False
+        self.flush()
+        if not TABLE_RULE_RE.fullmatch(stripped):
+            cells = "  ".join(cell.strip() for cell in stripped.strip("|").split("|"))
+            self.blocks.append({"t": "code", "text": clean(cells, 400)})
+        return True
+
+
+def markdown_blocks(text):
+    return Markdown().read(text)
+
+
+def plural(count, one, many):
+    return one if count == 1 else many % count
+
+
+def summary(blocks):
+    paragraphs = sum(1 for block in blocks if block["t"] in ("p", "q"))
+    images = sum(1 for block in blocks if block["t"] == "img")
+    parts = []
+    if paragraphs:
+        parts.append(plural(paragraphs, "1 paragraph", "%d paragraphs"))
+    if images:
+        parts.append(plural(images, "1 image", "%d images"))
+    if any(block["t"] == "li" for block in blocks):
+        parts.append("a list")
+    if any(block["t"] == "code" for block in blocks):
+        parts.append("code")
+    return " · ".join(parts)
+
+
+class IssueStore:
+    MATCH = 2
+
+    def __init__(self, statuses):
+        self.statuses = statuses
+        self.issues = {}
+        self.found = {}
+        self.mark = ""
+        self.arch_mark = ""
+        self.full_at = 0
+
+    @staticmethod
+    def path(team):
+        return os.path.join(CACHE, "issues-%s.json" % team)
+
+    def load(self, team):
+        cached = read_json(self.path(team), {})
+        self.issues = cached.get("issues") or {}
+        self.mark = cached.get("mark") or ""
+        self.arch_mark = cached.get("archMark") or ""
+        self.full_at = cached.get("fullAt") or 0
+        if cached.get("statuses") != self.statuses or cached.get("match") != self.MATCH:
+            self.issues, self.mark, self.arch_mark, self.full_at = {}, "", "", 0
+
+    def save(self, team):
+        write_private(self.path(team), json.dumps({"issues": self.issues, "mark": self.mark, "archMark": self.arch_mark,
+                                                   "fullAt": self.full_at, "statuses": self.statuses, "match": self.MATCH}))
+
+    def stale(self):
+        return not self.full_at or time.time() - self.full_at > FULL_EVERY
+
+    def replace(self, issues):
+        self.issues = issues
+        self.mark = max([issue["upd"] for issue in issues.values()] or [iso(time.time() - 5)])
+        self.full_at = time.time()
+
+    def start_archive_mark(self):
+        if not self.arch_mark:
+            self.arch_mark = iso(time.time() - 120)
+
+    def forget_moved(self, nodes):
+        changed = False
+        for node in nodes:
+            self.mark = max(self.mark, node.get("updatedAt") or "")
+            if self.issues.pop(node.get("id"), None):
+                changed = True
+        return changed
+
+    def forget_archived(self, nodes):
+        changed = False
+        for node in nodes:
+            self.arch_mark = max(self.arch_mark, node.get("archivedAt") or "")
+            if self.issues.pop(node.get("id"), None):
+                changed = True
+        return changed
+
+    def merge(self, nodes, keep, shape):
+        changed = False
+        for node in nodes:
+            self.mark = max(self.mark, node.get("updatedAt") or "")
+            if keep(node):
+                shaped = shape(node)
+                if self.issues.get(node["id"]) != shaped:
+                    self.issues[node["id"]] = shaped
+                    changed = True
+            elif self.issues.pop(node["id"], None):
+                changed = True
+        return changed
+
+    def saw(self, node):
+        self.mark = max(self.mark, node.get("updatedAt") or "")
+
+    def listed(self, issue_id, shaped):
+        self.issues[issue_id] = shaped
+        self.found.pop(issue_id, None)
+
+    def unlisted(self, issue_id):
+        self.issues.pop(issue_id, None)
+        return issue_id in self.found
+
+
+class Inbox:
+    def __init__(self, people):
+        self.people = people
+        self.notes = read_json(INBOX_FILE, {})
+        self.mark = max([note.get("upd", "") for note in self.notes.values()] or [""])
+        self.loaded_at = 0
+
+    def since(self):
+        return self.mark or iso(time.time() - 86400)
+
+    def load(self, api):
+        fresh = {}
+        for node in nodes_of(api.query(INBOX_Q), "notifications"):
+            note = shape_note(node, self.people)
+            if note:
+                fresh[note["id"]] = note
+            self.mark = max(self.mark, node.get("updatedAt") or "")
+        self.notes = fresh
+        self.loaded_at = time.time()
+        return True
+
+    def merge(self, nodes):
+        changed = False
+        for node in nodes:
+            self.mark = max(self.mark, node.get("updatedAt") or "")
+            note = shape_note(node, self.people)
+            if note and self.notes.get(note["id"]) != note:
+                self.notes[note["id"]] = note
+                changed = True
+        return changed
+
+    def change(self, note_id, **fields):
+        self.notes[note_id] = dict(self.notes[note_id], **fields)
+
+    def save(self):
+        kept = sorted(self.notes.values(), key=lambda note: note["upd"], reverse=True)[:INBOX_KEPT]
+        self.notes = {note["id"]: note for note in kept}
+        write_private(INBOX_FILE, json.dumps(self.notes))
+
+    def emit(self):
+        now = iso(time.time())
+        items = [note for note in self.notes.values()
+                 if not note["read"] and not note["gone"] and (not note["snoozed"] or note["snoozed"] < now)]
+        items.sort(key=lambda note: note["at"], reverse=True)
+        emit({"ev": "inbox", "items": items[:INBOX_SHOWN], "people": self.people.public()})
+
+
+def shape_team(team, member_ids):
+    return {"id": team["id"], "key": clean(team.get("key"), 10), "name": clean(team.get("name"), 80),
+            "color": color(team.get("color")), "member": team["id"] in member_ids, "cycles": bool(team.get("cyclesEnabled"))}
+
+
+def state_rank(state):
+    return STATE_ORDER.index(state["type"]) if state["type"] in STATE_ORDER else 9, state["pos"]
+
+
+def shape_states(team):
+    states = [{"id": state["id"], "name": clean(state.get("name"), 40), "type": clean(state.get("type"), 20),
+               "color": color(state.get("color")), "pos": state.get("position") or 0} for state in nodes_of(team, "states")]
+    return sorted(states, key=state_rank)
+
+
+def shape_projects(team):
+    return [{"id": project["id"], "name": clean(project.get("name"), 80), "color": color(project.get("color")),
+             "progress": float(project.get("progress") or 0), "health": clean(project.get("health"), 20),
+             "target": clean(project.get("targetDate"), 10), "url": clean(project.get("url"), 300),
+             "status": clean(nested(project, "status", "type"), 20)} for project in nodes_of(team, "projects")]
+
+
+def shape_cycle(cycle):
+    if not cycle:
+        return None
+    return {"id": cycle["id"], "number": int(cycle.get("number") or 0), "name": clean(cycle.get("name"), 60),
+            "starts": cycle.get("startsAt") or "", "ends": cycle.get("endsAt") or "", "progress": float(cycle.get("progress") or 0)}
+
+
+def state_wanted(state, names):
+    return squash(state["name"]) in names if names else state["type"] in OPEN_TYPES
+
+
+def is_pull_request(attachment, url):
+    return PULL_REQUEST_RE.match(url) or "github" in str(attachment.get("sourceType") or "").lower()
+
+
+def pull_requests(issue):
+    found = []
+    for attachment in nodes_of(issue, "attachments"):
+        url = clean(attachment.get("url"), 300)
+        if is_pull_request(attachment, url):
+            found.append({"title": clean(attachment.get("title"), 200), "sub": clean(attachment.get("subtitle"), 160), "url": url})
+    return found[:4]
+
+
+class Server:
+    def __init__(self):
+        self.inbound = queue.Queue()
+        self.api = None
+        self.people = People()
+        self.store = IssueStore(configured_statuses())
+        self.inbox = Inbox(self.people)
+        self.open = False
+        self.team = ""
+        self.me = read_json(ME_FILE, None)
+        self.me_at = 0
+        self.meta = read_json(META_FILE, {})
+        self.detail_id = ""
+        self.detail_at = 0
+        self.details = {}
+        self.last_poke = time.time()
+        self.next_poll = 0
+        self.handlers = {"open": self.on_open, "close": self.on_close, "team": self.on_team, "poke": self.on_poke,
+                         "refresh": self.on_refresh, "issue": self.on_issue, "image": self.on_image,
+                         "set": self.set_issue, "search": self.on_search, "read": self.update_note,
+                         "snooze": self.update_note}
+
+    def reader(self):
+        for line in sys.stdin:
+            try:
+                message = json.loads(line)
+                if isinstance(message, dict):
+                    self.inbound.put(message)
+            except ValueError:
+                pass
+        self.inbound.put({"op": "quit"})
+
+    def syncing(self):
+        return self.open and self.api
+
+    def next_message(self):
+        timeout = max(0.05, self.next_poll - time.time()) if self.syncing() else None
+        try:
+            return self.inbound.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def run(self):
+        threading.Thread(target=self.reader, daemon=True).start()
+        key = read_key()
+        emit({"ev": "hello", "key": bool(key)})
+        if key:
+            self.api = Api(key)
+            self.emit_cached_me()
+        while True:
+            message = self.next_message()
+            if message and message.get("op") == "quit":
+                return
+            try:
+                if message:
+                    self.handle(message)
+                elif self.syncing():
+                    self.poll()
+            except PanelError as error:
+                self.fail(error)
+            except Exception as error:
+                emit({"ev": "error", "msg": clean("Linear panel helper: %s" % error, 200)})
+                self.next_poll = time.time() + SLOW
+
+    def fail(self, error):
+        auth = error.code == "auth"
+        emit({"ev": "error", "msg": error.message, "auth": auth})
+        if auth:
+            self.api = None
+            emit({"ev": "hello", "key": False})
+        self.next_poll = time.time() + max(SLOW, min(error.details.get("wait") or 0, LONGEST_WAIT))
+
+    def interval(self):
+        base = FAST if time.time() - self.last_poke < IDLE_AFTER else SLOW
+        if self.api and self.api.tight():
+            base *= 4
+        return base
+
+    def handle(self, message):
+        op = message.get("op")
+        if op == "key":
+            self.set_key(str(message.get("key") or "").strip())
+        elif not self.api:
+            self.handle_without_key(op)
+        elif op in self.handlers:
+            self.handlers[op](message)
+
+    def handle_without_key(self, op):
+        if op in ("open", "team"):
+            self.open = op == "open" or self.open
+            emit({"ev": "hello", "key": False})
+        if op == "close":
+            self.open = False
+
+    def on_open(self, message):
+        self.open = True
+        self.last_poke = time.time()
+        self.set_team(str(message.get("team") or ""))
+        self.poll()
+
+    def on_close(self, message):
+        self.open = False
+        self.detail_id = ""
+        self.people.save()
+
+    def on_team(self, message):
+        self.set_team(str(message.get("team") or ""))
+        self.poll()
+
+    def on_poke(self, message):
+        self.last_poke = time.time()
+        if self.next_poll - time.time() > FAST:
+            self.next_poll = time.time() + 0.2
+
+    def on_refresh(self, message):
+        self.store.full_at = 0
+        self.meta_for(self.team_ids(), force=True)
+        self.poll()
+
+    def on_issue(self, message):
+        issue_id = str(message.get("id") or "")
+        self.detail_id = issue_id if ID_RE.match(issue_id) else ""
+        if self.detail_id:
+            if self.detail_id in self.details:
+                emit(self.details[self.detail_id])
+            self.load_detail()
+
+    def on_image(self, message):
+        self.image(str(message.get("url") or ""))
+
+    def on_search(self, message):
+        self.search(str(message.get("q") or ""))
+
+    def set_key(self, key):
+        if not KEY_RE.match(key):
+            emit({"ev": "keyResult", "ok": False, "msg": "That isn’t a Linear personal API key (they start with lin_api_)"})
+            return
+        api = Api(key)
+        try:
+            api.query(CHECK_Q)
+        except PanelError as error:
+            emit({"ev": "keyResult", "ok": False, "msg": "Linear didn’t accept that key" if error.code == "auth" else error.message})
+            return
+        write_private(KEY_FILE, key + "\n")
+        self.api = api
+        emit({"ev": "keyResult", "ok": True})
+        emit({"ev": "hello", "key": True})
+        if self.open:
+            self.set_team(self.team)
+            self.poll()
+
+    def emit_cached_me(self):
+        if self.me:
+            emit(dict(self.me, ev="me"))
+
+    def load_me(self, force=False):
+        if not force and self.me and time.time() - self.me_at < META_EVERY:
+            return
+        data = self.api.query(ME_Q)
+        members = {team["id"] for team in nodes_of(data, "myTeams", "teams")}
+        teams = [shape_team(team, members) for team in nodes_of(data, "teams")[:100] if ID_RE.match(str(team.get("id") or ""))]
+        teams.sort(key=lambda team: (not team["member"], team["name"].lower()))
+        organization = data.get("organization") or {}
+        self.me = {"id": self.people.see(data.get("viewer") or {}), "org": clean(organization.get("name"), 80),
+                   "orgKey": clean(organization.get("urlKey"), 60), "teams": teams}
+        self.me_at = time.time()
+        write_private(ME_FILE, json.dumps(self.me))
+        emit(dict(self.me, ev="me", people=self.people.public()))
+
+    def teams(self):
+        return (self.me or {}).get("teams", [])
+
+    def team_ids(self):
+        if self.team == "all":
+            return [team["id"] for team in self.teams() if team["member"]]
+        return [self.team] if self.team else []
+
+    def meta_for(self, team_ids, force=False):
+        changed = False
+        for team_id in team_ids[:META_TEAMS]:
+            current = self.meta.get(team_id)
+            if current and not force and time.time() - current.get("at", 0) < META_EVERY:
+                continue
+            team = self.api.query(META_Q, {"id": team_id}).get("team") or {}
+            self.meta[team_id] = {"at": time.time(), "key": clean(team.get("key"), 10), "states": shape_states(team),
+                                  "projects": shape_projects(team), "cycles": bool(team.get("cyclesEnabled")),
+                                  "cycle": shape_cycle(team.get("activeCycle"))}
+            changed = True
+        if changed:
+            write_private(META_FILE, json.dumps(self.meta))
+        return changed
+
+    def chosen_team(self, team):
+        teams = self.teams()
+        if team != "all" and team not in {known["id"] for known in teams}:
+            team = next((known["id"] for known in teams if known["member"]), teams[0]["id"] if teams else "")
+        return team
+
+    def set_team(self, team):
+        if team != "all" and not ID_RE.match(team):
+            team = ""
+        if not self.me:
+            self.load_me(force=True)
+        team = self.chosen_team(team)
+        if team == self.team and self.store.issues:
+            self.emit_list()
+            return
+        self.team = team
+        self.store.load(team)
+        emit({"ev": "team", "team": team})
+        if self.store.issues:
+            self.emit_list()
+
+    def allowed(self, team_ids):
+        names = {squash(name) for name in self.store.statuses}
+        return sorted(state["id"] for team_id in team_ids
+                      for state in (self.meta.get(team_id) or {}).get("states", []) if state_wanted(state, names))
+
+    def filter_for(self, team_ids, inside=True):
+        return {"team": {"id": {"in": team_ids}}, "state": {"id": {"in" if inside else "nin": self.allowed(team_ids)}}}
+
+    def full_sync(self, team_ids):
+        issues, after = {}, None
+        wanted = self.filter_for(team_ids)
+        while wanted["state"]["id"]["in"] and len(issues) < MAX_ISSUES:
+            page = self.api.query(ISSUES_Q, {"f": wanted, "after": after}).get("issues") or {}
+            for node in page.get("nodes") or []:
+                issues[node["id"]] = shape_issue(node, self.people)
+            page_info = page.get("pageInfo") or {}
+            if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+                break
+            after = page_info["endCursor"]
+        self.store.replace(issues)
+
+    def keep(self, node):
+        if node.get("archivedAt") or node.get("trashed"):
+            return False
+        return nested(node, "state", "id") in self.allowed([nested(node, "team", "id") or ""])
+
+    def shape(self, node):
+        return shape_issue(node, self.people)
+
+    def known_team_ids(self):
+        team_ids = self.team_ids()
+        if not self.me:
+            self.load_me(force=True)
+            team_ids = self.team_ids()
+        self.load_me()
+        return team_ids
+
+    def poll(self):
+        team_ids = self.known_team_ids()
+        if not team_ids:
+            emit({"ev": "list", "team": self.team, "issues": [], "meta": {}, "people": {}, "at": time.time()})
+            self.next_poll = time.time() + SLOW
+            return
+        changed = self.meta_for(team_ids)
+        if self.store.stale():
+            self.full_sync(team_ids)
+            changed = True
+        inbox_changed = self.inbox.load(self.api) if not self.inbox.loaded_at else False
+        delta = self.fetch_delta(team_ids)
+        changed = self.merge_issues(delta, team_ids) or changed
+        inbox_changed = self.inbox.merge(nodes_of(delta, "notifications")) or inbox_changed
+        if self.people.fetch_photos():
+            changed = inbox_changed = True
+        self.publish(changed, inbox_changed)
+        if self.detail_id and time.time() - self.detail_at > DETAIL_EVERY:
+            self.load_detail()
+        self.people.save()
+        emit({"ev": "synced", "at": time.time(), "limits": self.api.limits})
+        self.next_poll = time.time() + self.interval()
+
+    def fetch_delta(self, team_ids):
+        self.store.start_archive_mark()
+        since = {"gt": self.store.mark}
+        return self.api.query(DELTA_Q, {"f": dict(self.filter_for(team_ids), updatedAt=since),
+                                        "g": dict(self.filter_for(team_ids, inside=False), updatedAt=since),
+                                        "h": {"team": {"id": {"in": team_ids}}, "archivedAt": {"gt": self.store.arch_mark}},
+                                        "nf": {"updatedAt": {"gt": self.inbox.since()}}})
+
+    def merge_issues(self, delta, team_ids):
+        updated = delta.get("issues") or {}
+        moved = delta.get("gone") or {}
+        nodes = updated.get("nodes") or []
+        changed = self.store.forget_moved(moved.get("nodes") or [])
+        changed = self.store.forget_archived(nodes_of(delta, "binned")) or changed
+        if nested(updated, "pageInfo", "hasNextPage") or nested(moved, "pageInfo", "hasNextPage"):
+            self.full_sync(team_ids)
+            return True
+        changed = self.store.merge(nodes, self.keep, self.shape) or changed
+        if self.detail_id and any(node["id"] == self.detail_id for node in nodes):
+            self.detail_at = 0
+        return changed
+
+    def publish(self, changed, inbox_changed):
+        if changed:
+            self.store.save(self.team)
+            self.emit_list()
+        if inbox_changed:
+            self.inbox.save()
+            self.inbox.emit()
+
+    def emit_list(self):
+        meta = {team_id: self.meta.get(team_id) for team_id in self.team_ids() if self.meta.get(team_id)}
+        emit({"ev": "list", "team": self.team, "issues": list(self.store.issues.values()), "meta": meta,
+              "people": self.people.public(), "at": time.time()})
+
+    def update_note(self, message):
+        op = message.get("op")
+        note_id = str(message.get("id") or "")
+        if not ID_RE.match(note_id) or note_id not in self.inbox.notes:
+            return
+        change = {"readAt": iso(time.time())} if op == "read" else {"snoozedUntilAt": iso(tomorrow_morning())}
+        data = self.api.query(NOTE_M, {"id": note_id, "input": change})
+        ok = bool(nested(data, "notificationUpdate", "success"))
+        if ok:
+            if op == "read":
+                self.inbox.change(note_id, read=True)
+            else:
+                self.inbox.change(note_id, snoozed=change["snoozedUntilAt"])
+            self.inbox.save()
+            self.inbox.emit()
+        done = "Marked read" if op == "read" else "Snoozed until tomorrow 9:00"
+        emit({"ev": "done", "op": op, "ok": ok, "id": note_id, "msg": done if ok else "Linear didn’t take that"})
+
+    def children(self, issue):
+        kids = []
+        for child in nodes_of(issue, "children"):
+            state = child.get("state") or {}
+            kids.append({"id": child.get("id"), "key": clean(child.get("identifier"), 20), "title": clean(child.get("title"), 200),
+                         "stType": clean(state.get("type"), 20), "stName": clean(state.get("name"), 40),
+                         "who": self.people.see(child.get("assignee"))})
+        return kids
+
+    def last_comment(self, comments):
+        if not comments:
+            return None
+        last = comments[-1]
+        return {"who": self.people.see(last.get("user")), "at": last.get("createdAt") or "",
+                "text": plain_line(last.get("body"), 600)}
+
+    def remember_detail(self, issue_id, detail):
+        self.details[issue_id] = detail
+        if len(self.details) > DETAILS_KEPT:
+            self.details.pop(next(iter(self.details)))
+
+    def load_detail(self):
+        issue_id = self.detail_id
+        issue = self.api.query(DETAIL_Q, {"id": issue_id}).get("issue") or {}
+        if not issue:
+            return
+        blocks = markdown_blocks(issue.get("description") or "")
+        comments = sorted(nodes_of(issue, "comments"), key=lambda comment: comment.get("createdAt") or "")
+        detail = {"ev": "detail", "id": issue_id, "blocks": blocks, "summary": summary(blocks), "kids": self.children(issue),
+                  "prs": pull_requests(issue), "comments": len(comments), "more": len(comments) >= 30,
+                  "last": self.last_comment(comments)}
+        self.people.fetch_photos()
+        detail["people"] = self.people.public()
+        self.remember_detail(issue_id, detail)
+        self.detail_at = time.time()
+        if issue_id == self.detail_id:
+            emit(detail)
+
+    def image(self, url):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            return
+        path = os.path.join(CACHE, "images", url_hash(url) + ".img")
+        ok = os.path.exists(path) or fetch_image(url, path, IMAGE_CAP, key=self.api.key)
+        emit({"ev": "image", "url": url, "path": path if ok else ""})
+
+    def search(self, text):
+        text = clean(text, 100).strip()
+        team_ids = self.team_ids()
+        if not text or not team_ids:
+            return
+        terms = [{"title": {"containsIgnoreCase": text}}]
+        number = ISSUE_NUMBER_RE.fullmatch(text)
+        if number:
+            terms.append({"number": {"eq": int(number.group(1))}})
+        wanted = dict(self.filter_for(team_ids, inside=False), **{"or": terms})
+        nodes = nodes_of(self.api.query(SEARCH_Q, {"f": wanted}), "issues")
+        self.store.found = {node["id"]: shape_issue(node, self.people) for node in nodes if not node.get("trashed")}
+        self.people.fetch_photos()
+        emit({"ev": "found", "q": text, "issues": list(self.store.found.values()), "people": self.people.public()})
+
+    def wanted_change(self, message):
+        change = {}
+        if "state" in message and ID_RE.match(str(message["state"])):
+            change["stateId"] = message["state"]
+        if "priority" in message and str(message["priority"]) in ("0", "1", "2", "3", "4"):
+            change["priority"] = int(message["priority"])
+        return change
+
+    def set_issue(self, message):
+        issue_id = str(message.get("id") or "")
+        if not ID_RE.match(issue_id) or (issue_id not in self.store.issues and issue_id not in self.store.found):
+            return
+        change = self.wanted_change(message)
+        if not change:
+            return
+        result = self.api.query(UPDATE_M, {"id": issue_id, "input": change}).get("issueUpdate") or {}
+        ok = bool(result.get("success") and result.get("issue"))
+        if ok:
+            node = result["issue"]
+            self.store.saw(node)
+            if self.keep(node):
+                self.store.listed(issue_id, shape_issue(node, self.people))
+            elif self.store.unlisted(issue_id):
+                self.store.found[issue_id] = shape_issue(node, self.people)
+            self.store.save(self.team)
+            self.emit_list()
+        emit({"ev": "done", "op": "set", "ok": ok, "id": issue_id, "msg": "" if ok else "Linear didn’t take that change"})
+
+
+def cmd_key():
+    key = sys.stdin.readline().strip()
+    if not KEY_RE.match(key):
+        sys.exit("That isn’t a Linear personal API key (they start with lin_api_)")
+    try:
+        Api(key).query(CHECK_Q)
+    except PanelError as error:
+        sys.exit(error.message)
+    write_private(KEY_FILE, key + "\n")
+    print("Saved; the panel uses it from now on")
+
+
+def cmd_forget():
+    remove_quietly(KEY_FILE)
+    shutil.rmtree(CACHE, ignore_errors=True)
+    print("Removed the key and the cache")
+
+
+def cmd_usage():
+    key = read_key()
+    if not key:
+        sys.exit("No key yet: open the panel and paste one")
+    api = Api(key)
+    api.query(CHECK_Q)
+    limits = api.limits
+    print("requests left this hour: %s of %s" % (int(limits.get("req", -1)), int(limits.get("reqMax", -1))))
+    print("complexity left this hour: %s of %s" % (int(limits.get("cx", -1)), int(limits.get("cxMax", -1))))
+
+
+COMMANDS = {"serve": lambda: Server().run(), "key": cmd_key, "forget": cmd_forget, "usage": cmd_usage}
+
+
+def main(argv):
+    command = argv[0] if argv else ""
+    if command not in COMMANDS:
+        sys.exit(USAGE)
+    COMMANDS[command]()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

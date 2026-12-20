@@ -1,0 +1,10 @@
+[Plymouth Theme]
+Name=Desktop
+Description=The login screen's look for the disk unlock.
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/desktop
+ScriptFile=/usr/share/plymouth/themes/desktop/desktop.script
+ConsoleLogBackgroundColor=0x000000
+Font=@FONT@ 10

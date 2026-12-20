@@ -1,0 +1,6 @@
+.config/hypr/user/
+.config/quickshell/settings.local.json
+.config/quickshell/settings.machine.json
+__pycache__/
+/screenshots/
+/_site/

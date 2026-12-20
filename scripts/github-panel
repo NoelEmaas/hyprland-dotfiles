@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+import functools
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+from panel import PanelError, atomic_write, clean, xdg, xdg_open
+
+GH = "/usr/bin/gh"
+CACHE = os.path.join(xdg("XDG_CACHE_HOME", ".cache"), "github-panel")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+LOGIN_RE = re.compile(r"[A-Za-z0-9-]{1,40}")
+NODE_ID_RE = re.compile(r"[A-Za-z0-9_=-]{1,80}")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+HTTPS_RE = re.compile(r"https://[A-Za-z0-9.-]{1,200}(/[^\s\x00-\x1f\x7f]{0,600})?")
+USAGE = """usage: github-panel COMMAND
+
+  repos [--cached]                     repos you can open, most recently pushed first
+  prs OWNER/NAME                       open pull requests with checks, and those closed in the last 24 hours
+  pr OWNER/NAME N                      one pull request, for watching its CI
+  annotation OWNER/NAME CHECK_RUN_ID   the first failing line a check reported
+  merge OWNER/NAME N squash|merge|rebase DELETE(0|1) AUTO(0|1) HEAD_SHA [TITLE]
+  ready|draft|reopen OWNER/NAME N
+  close OWNER/NAME N DELETE(0|1)
+  rerun OWNER/NAME RUN_ID
+  open URL                             open an https address in the browser"""
+MERGE_METHODS = ("squash", "merge", "rebase")
+FLAGS = ("0", "1")
+WRITE_PERMISSIONS = ("WRITE", "MAINTAIN", "ADMIN")
+COUNTS_PER_QUERY = 100
+MAX_REPOS = 1000
+EVENT_PAGES = (1, 2, 3)
+EVENTS_PER_PAGE = 100
+ENOUGH_ACTIVE = 8
+DAY = 86400
+
+
+def repo_arg(text):
+    if not REPO_RE.match(text or ""):
+        raise PanelError("Not a repository name", 2)
+    return text
+
+
+def num_arg(text, big=False):
+    if not re.fullmatch(r"[0-9]{1,20}" if big else r"[0-9]{1,9}", text or ""):
+        raise PanelError("Not a number", 2)
+    return text
+
+
+def flag_arg(text, message):
+    if text not in FLAGS:
+        raise PanelError(message, 2)
+    return text == "1"
+
+
+def warn(error):
+    print(error.message, file=sys.stderr)
+
+
+def gh(args, timeout=40):
+    try:
+        process = subprocess.run([GH] + args, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise PanelError("gh isn’t installed", 127)
+    except subprocess.TimeoutExpired:
+        raise PanelError("GitHub didn’t answer in time", 3)
+    if process.returncode != 0:
+        lines = (process.stderr or process.stdout or "").strip().splitlines()
+        message = lines[-1] if lines else "gh failed"
+        if "auth login" in (process.stderr or ""):
+            message = "gh isn’t signed in: run gh auth login"
+        raise PanelError(clean(message, 160), process.returncode or 1)
+    return process.stdout
+
+
+def graphql(query, **variables):
+    args = ["api", "graphql", "-f", "query=" + query]
+    for name, value in variables.items():
+        if value is None:
+            continue
+        if isinstance(value, list):
+            for item in value:
+                args += ["-f", "%s[]=%s" % (name, item)]
+        else:
+            args += ["-F" if isinstance(value, int) else "-f", "%s=%s" % (name, value)]
+    answer = json.loads(gh(args) or "{}")
+    if answer.get("errors") and not answer.get("data"):
+        raise PanelError(clean(answer["errors"][0].get("message", "GitHub refused the query"), 160), 2)
+    return answer.get("data") or {}
+
+
+def nested(data, *keys):
+    for key in keys:
+        data = (data or {}).get(key)
+    return data
+
+
+def total_count(data, *keys):
+    return int(nested(data, *keys, "totalCount") or 0)
+
+
+REPOS_URL = "/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member"
+REPO_JQ = ".[] | {repo: .full_name, pushed: .pushed_at, private: .private, archived: .archived, id: .node_id}"
+EVENTS_JQ = ".[] | [.type, .repo.name, .created_at] | @tsv"
+ACTIVE_EVENTS = {"PushEvent", "PullRequestEvent", "PullRequestReviewEvent", "PullRequestReviewCommentEvent",
+                 "IssueCommentEvent", "IssuesEvent", "CreateEvent", "CommitCommentEvent", "ReleaseEvent"}
+COUNTS_Q = """query($ids:[ID!]!){nodes(ids:$ids){... on Repository{id pullRequests(states:OPEN){totalCount}}}}"""
+
+
+def recent_activity():
+    active = {}
+    try:
+        login = clean(gh(["api", "user", "--jq", ".login"]), 40)
+        if not LOGIN_RE.fullmatch(login):
+            return active
+        for page in EVENT_PAGES:
+            url = "/users/%s/events?per_page=%d&page=%d" % (login, EVENTS_PER_PAGE, page)
+            lines = gh(["api", url, "--jq", EVENTS_JQ]).splitlines()
+            for line in lines:
+                parts = line.split("\t")
+                if len(parts) == 3 and parts[0] in ACTIVE_EVENTS and REPO_RE.match(parts[1]):
+                    active.setdefault(parts[1], clean(parts[2], 40))
+            if len(lines) < EVENTS_PER_PAGE or len(active) >= ENOUGH_ACTIVE:
+                break
+    except PanelError as error:
+        warn(error)
+    return active
+
+
+def list_repos():
+    rows, by_node = [], {}
+    seen = set()
+    for line in gh(["api", "--paginate", REPOS_URL, "--jq", REPO_JQ], timeout=60).splitlines()[:MAX_REPOS]:
+        try:
+            repo = json.loads(line)
+        except ValueError:
+            continue
+        name = repo.get("repo") or ""
+        if repo.get("archived") or not REPO_RE.match(name) or name in seen:
+            continue
+        seen.add(name)
+        row = {"repo": name, "pushed": clean(repo.get("pushed"), 40), "private": bool(repo.get("private")), "open": 0}
+        rows.append(row)
+        node_id = repo.get("id")
+        if isinstance(node_id, str) and NODE_ID_RE.fullmatch(node_id):
+            by_node[node_id] = row
+    return rows, by_node
+
+
+def count_open_pulls(by_node):
+    node_ids = list(by_node)
+    for start in range(0, len(node_ids), COUNTS_PER_QUERY):
+        try:
+            data = graphql(COUNTS_Q, ids=node_ids[start:start + COUNTS_PER_QUERY])
+        except ValueError:
+            continue
+        except PanelError as error:
+            warn(error)
+            continue
+        for node in data.get("nodes") or []:
+            if node and node.get("id") in by_node:
+                by_node[node["id"]]["open"] = total_count(node, "pullRequests")
+
+
+def cmd_repos(args):
+    path = os.path.join(CACHE, "repos.json")
+    if "--cached" in args:
+        try:
+            with open(path) as handle:
+                print(handle.read())
+        except OSError:
+            print("[]")
+        return
+    rows, by_node = list_repos()
+    count_open_pulls(by_node)
+    active = recent_activity()
+    for row in rows:
+        if row["repo"] in active:
+            row["active"] = active[row["repo"]]
+    rows.sort(key=lambda row: row["pushed"], reverse=True)
+    text = json.dumps(rows)
+    os.makedirs(CACHE, exist_ok=True)
+    atomic_write(path, text)
+    print(text)
+
+
+PR_FIELDS = """number title url isDraft state createdAt updatedAt mergedAt closedAt
+  author{login} headRefName baseRefName headRefOid headRepositoryOwner{login}
+  mergeable mergeStateStatus reviewDecision viewerCanUpdate
+  comments{totalCount} commitCount:commits{totalCount}
+  autoMergeRequest{enabledAt}
+  reviewRequests(first:20){nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}}
+  latestOpinionatedReviews(first:20){nodes{state author{login}}}
+  last:commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{
+    __typename
+    ... on CheckRun{databaseId name status conclusion startedAt completedAt detailsUrl
+      checkSuite{workflowRun{databaseId event workflow{name}} app{name}}}
+    ... on StatusContext{context state targetUrl description createdAt}}}}}}}"""
+
+PRS_Q = """query($owner:String!,$name:String!){viewer{login}
+ repository(owner:$owner,name:$name){nameWithOwner url viewerPermission
+  squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed autoMergeAllowed deleteBranchOnMerge
+  owner{login} defaultBranchRef{name}
+  open:pullRequests(states:OPEN, first:50, orderBy:{field:UPDATED_AT,direction:DESC}){totalCount nodes{%s}}
+  closed:pullRequests(states:[CLOSED,MERGED], first:40, orderBy:{field:UPDATED_AT,direction:DESC}){
+   nodes{number title url state updatedAt mergedAt closedAt author{login} headRefName baseRefName
+    headRepositoryOwner{login} comments{totalCount}}}}}""" % PR_FIELDS
+
+PR_Q = """query($owner:String!,$name:String!,$n:Int!){viewer{login}
+ repository(owner:$owner,name:$name){pullRequest(number:$n){%s}}}""" % PR_FIELDS
+
+FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+STATUS_STATES = {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail"}
+MAX_CHECKS = 100
+
+
+def check_run_state(status, conclusion):
+    if not conclusion and status != "COMPLETED":
+        return "run" if status == "IN_PROGRESS" else "queued"
+    if conclusion == "SUCCESS":
+        return "pass"
+    if conclusion in FAILED:
+        return "fail"
+    if conclusion == "CANCELLED":
+        return "cancel"
+    return "skip"
+
+
+def check_run(check):
+    suite = check.get("checkSuite") or {}
+    run = suite.get("workflowRun") or {}
+    workflow = nested(run, "workflow", "name") or nested(suite, "app", "name") or ""
+    return {"kind": "run", "id": int(check.get("databaseId") or 0), "run": int(run.get("databaseId") or 0),
+            "name": clean(check.get("name"), 120), "workflow": clean(workflow, 80), "event": clean(run.get("event"), 40),
+            "state": check_run_state(check.get("status") or "", check.get("conclusion") or ""),
+            "started": check.get("startedAt") or "", "completed": check.get("completedAt") or "",
+            "url": check.get("detailsUrl") or ""}
+
+
+def status_context(check):
+    return {"kind": "status", "id": 0, "run": 0, "name": clean(check.get("context"), 120), "workflow": "",
+            "event": "", "state": STATUS_STATES.get(check.get("state") or "", "run"),
+            "started": check.get("createdAt") or "", "completed": "", "url": check.get("targetUrl") or "",
+            "note": clean(check.get("description"), 120)}
+
+
+def check_of(check):
+    return check_run(check) if check.get("__typename") == "CheckRun" else status_context(check)
+
+
+def check_key(check):
+    return check["kind"], check["workflow"], check["name"], check["event"]
+
+
+def latest_only(checks):
+    best = {}
+    for check in checks:
+        key = check_key(check)
+        if key not in best or (check["started"], check["id"]) > (best[key]["started"], best[key]["id"]):
+            best[key] = check
+    return [check for check in checks if best[check_key(check)] is check]
+
+
+def review_requests(pull):
+    requested = []
+    for request in nested(pull, "reviewRequests", "nodes") or []:
+        reviewer = request.get("requestedReviewer") or {}
+        requested.append(clean(reviewer.get("login") or ("@" + (reviewer.get("slug") or "team")), 60))
+    return requested
+
+
+def reviews(pull):
+    approved, changes = [], []
+    for review in nested(pull, "latestOpinionatedReviews", "nodes") or []:
+        reviewer = clean(nested(review, "author", "login"), 60)
+        if review.get("state") == "APPROVED":
+            approved.append(reviewer)
+        elif review.get("state") == "CHANGES_REQUESTED":
+            changes.append(reviewer)
+    return approved, changes
+
+
+def open_details(pull, viewer):
+    commit = (nested(pull, "last", "nodes") or [{}])[0].get("commit") or {}
+    contexts = (nested(commit, "statusCheckRollup", "contexts", "nodes") or [])[:MAX_CHECKS]
+    requested = review_requests(pull)
+    approved, changes = reviews(pull)
+    return {"headSha": pull.get("headRefOid") or "", "commits": total_count(pull, "commitCount"),
+            "mergeable": pull.get("mergeable") or "UNKNOWN", "mergeState": pull.get("mergeStateStatus") or "UNKNOWN",
+            "review": pull.get("reviewDecision") or "", "canUpdate": bool(pull.get("viewerCanUpdate")),
+            "auto": bool(pull.get("autoMergeRequest")), "requested": requested, "reviewMe": viewer in requested,
+            "approved": approved, "changes": changes, "pushed": commit.get("committedDate") or "",
+            "checks": latest_only([check_of(check) for check in contexts])}
+
+
+def pr_of(pull, viewer):
+    author = nested(pull, "author", "login") or "ghost"
+    shaped = {"n": int(pull.get("number") or 0), "title": clean(pull.get("title"), 240), "url": pull.get("url") or "",
+              "draft": bool(pull.get("isDraft")), "state": (pull.get("state") or "OPEN").lower(),
+              "author": clean(author, 60), "mine": author == viewer, "updated": pull.get("updatedAt") or "",
+              "created": pull.get("createdAt") or "", "merged": pull.get("mergedAt") or "",
+              "closed": pull.get("closedAt") or "", "head": clean(pull.get("headRefName"), 200),
+              "base": clean(pull.get("baseRefName"), 200), "headOwner": clean(nested(pull, "headRepositoryOwner", "login"), 60),
+              "comments": total_count(pull, "comments")}
+    if shaped["state"] == "open":
+        shaped.update(open_details(pull, viewer))
+    return shaped
+
+
+def split(repo):
+    owner, name = repo.split("/", 1)
+    return owner, name
+
+
+def ended_at(pull):
+    return pull.get("merged") or pull.get("closed") or ""
+
+
+def closed_today(pulls):
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - DAY))
+    recent = [pull for pull in pulls if ended_at(pull) >= since]
+    return sorted(recent, key=ended_at, reverse=True)
+
+
+def merge_methods(repo):
+    allowed = (("squash", repo.get("squashMergeAllowed")), ("merge", repo.get("mergeCommitAllowed")),
+               ("rebase", repo.get("rebaseMergeAllowed")))
+    return [method for method, ok in allowed if ok]
+
+
+def cmd_prs(args):
+    full_name = repo_arg(args[0])
+    owner, name = split(full_name)
+    data = graphql(PRS_Q, owner=owner, name=name)
+    viewer = nested(data, "viewer", "login") or ""
+    repo = data.get("repository")
+    if not repo:
+        raise PanelError("That repository isn’t there, or you can’t see it", 2)
+    result = {"viewer": viewer, "repo": repo.get("nameWithOwner") or full_name, "url": repo.get("url") or "",
+              "owner": nested(repo, "owner", "login") or owner,
+              "write": (repo.get("viewerPermission") or "READ") in WRITE_PERMISSIONS,
+              "methods": merge_methods(repo), "autoMerge": bool(repo.get("autoMergeAllowed")),
+              "deleteOnMerge": bool(repo.get("deleteBranchOnMerge")), "openCount": total_count(repo, "open"),
+              "open": [pr_of(pull, viewer) for pull in nested(repo, "open", "nodes") or []],
+              "closed": closed_today([pr_of(pull, viewer) for pull in nested(repo, "closed", "nodes") or []]),
+              "at": int(time.time())}
+    result["closedCount"] = len(result["closed"])
+    print(json.dumps(result))
+
+
+def cmd_pr(args):
+    repo, number = repo_arg(args[0]), num_arg(args[1])
+    owner, name = split(repo)
+    data = graphql(PR_Q, owner=owner, name=name, n=int(number))
+    pull = nested(data, "repository", "pullRequest")
+    if not pull:
+        raise PanelError("That pull request isn’t there", 2)
+    print(json.dumps(pr_of(pull, nested(data, "viewer", "login") or "")))
+
+
+def first_failure(notes):
+    if not isinstance(notes, list):
+        return None
+    failing = next((note for note in notes if note.get("annotation_level") == "failure"), None)
+    return failing or (notes[0] if notes else None)
+
+
+def annotation_lines(note):
+    lines = []
+    where = clean(note.get("path"), 120)
+    if where and where != ".github":
+        line = note.get("start_line")
+        title = " › " + clean(note.get("title"), 80) if note.get("title") else ""
+        lines.append(where + (":%s" % line if line else "") + title)
+    for text in str(note.get("message") or "").splitlines():
+        if text.strip():
+            lines.append(clean(text, 140))
+        if len(lines) >= 3:
+            break
+    return lines[:3]
+
+
+def cmd_annotation(args):
+    repo, check_id = repo_arg(args[0]), num_arg(args[1], big=True)
+    raw = gh(["api", "repos/%s/check-runs/%s/annotations" % (repo, check_id), "-q", "."], timeout=20)
+    try:
+        notes = json.loads(raw or "[]")
+    except ValueError:
+        notes = []
+    note = first_failure(notes)
+    print(json.dumps({"lines": annotation_lines(note) if note else []}))
+
+
+def run_gh(args):
+    lines = [line for line in (gh(args, timeout=90) or "").splitlines() if line.strip()]
+    if lines:
+        print(clean(lines[-1], 160))
+
+
+def cmd_merge(args):
+    repo, number = repo_arg(args[0]), num_arg(args[1])
+    method, delete, auto, sha = args[2:6]
+    if method not in MERGE_METHODS or delete not in FLAGS or auto not in FLAGS:
+        raise PanelError("Bad merge arguments", 2)
+    if not SHA_RE.fullmatch(sha):
+        raise PanelError("Bad head commit", 2)
+    command = ["pr", "merge", number, "-R", repo, "--" + method, "--match-head-commit", sha]
+    if delete == "1":
+        command.append("--delete-branch")
+    if auto == "1":
+        command.append("--auto")
+    title = clean(args[6], 250) if len(args) == 7 else ""
+    if title and method != "rebase":
+        command += ["--subject", title]
+    run_gh(command)
+
+
+PR_ACTIONS = {"ready": ["ready"], "draft": ["ready", "--undo"], "reopen": ["reopen"]}
+
+
+def cmd_pr_action(action, args):
+    repo, number = repo_arg(args[0]), num_arg(args[1])
+    verb, *extra = PR_ACTIONS[action]
+    run_gh(["pr", verb, number, "-R", repo] + extra)
+
+
+def cmd_close(args):
+    repo, number = repo_arg(args[0]), num_arg(args[1])
+    delete = flag_arg(args[2], "Bad close arguments")
+    run_gh(["pr", "close", number, "-R", repo] + (["--delete-branch"] if delete else []))
+
+
+def cmd_rerun(args):
+    run_gh(["run", "rerun", num_arg(args[1], big=True), "--failed", "-R", repo_arg(args[0])])
+
+
+def cmd_open(args):
+    if not HTTPS_RE.fullmatch(args[0]):
+        raise PanelError("Only https addresses open from here", 2)
+    xdg_open(args[0])
+
+
+COMMANDS = {
+    "repos": (None, cmd_repos),
+    "prs": ((1,), cmd_prs),
+    "pr": ((2,), cmd_pr),
+    "annotation": ((2,), cmd_annotation),
+    "merge": ((6, 7), cmd_merge),
+    "ready": ((2,), functools.partial(cmd_pr_action, "ready")),
+    "draft": ((2,), functools.partial(cmd_pr_action, "draft")),
+    "reopen": ((2,), functools.partial(cmd_pr_action, "reopen")),
+    "close": ((3,), cmd_close),
+    "rerun": ((2,), cmd_rerun),
+    "open": ((1,), cmd_open),
+}
+
+
+def main(argv):
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
+    arities, handler = COMMANDS.get(command, ((), None))
+    try:
+        if handler is None or (arities is not None and len(args) not in arities):
+            raise PanelError(USAGE, 2)
+        handler(args)
+    except PanelError as error:
+        warn(error)
+        return error.code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,316 @@
+{
+  "title": "Hyprland dotfiles",
+  "description": "A Quickshell bar and panels, two themes and an installer, for Arch Linux and Arch-based systems.",
+  "repository": "https://github.com/NoelEmaas/hyprland-dotfiles",
+  "themes": [
+    "dark",
+    "light"
+  ],
+  "preview": "overview",
+  "video": "video/tour.mp4",
+  "home": {
+    "hero": {
+      "shot": "hero",
+      "alt": "The launcher open over the desktop"
+    },
+    "heading": "A complete Hyprland desktop for Arch Linux.",
+    "lead": "A Quickshell bar and panels, two themes and one installer. Works on Arch and on systems built from it.",
+    "install": {
+      "label": "./install.sh",
+      "command": "git clone https://github.com/NoelEmaas/hyprland-dotfiles.git ~/.dotfiles && cd ~/.dotfiles && ./install.sh"
+    },
+    "bars": [
+      {
+        "shot": "bar-pc",
+        "title": "Desktop",
+        "zones": [
+          [
+            "Left",
+            "Apps · Workspaces · Focused window"
+          ],
+          [
+            "Centre",
+            "Music · Clock · Weather"
+          ],
+          [
+            "Right",
+            "Sound · Display · Wi-Fi · Bluetooth · Notifications · Profile"
+          ]
+        ]
+      },
+      {
+        "shot": "bar-mac",
+        "title": "MacBook",
+        "zones": [
+          [
+            "Left",
+            "Apps · Workspaces"
+          ],
+          [
+            "Centre",
+            "Music · notch · Weather"
+          ],
+          [
+            "Right",
+            "Sound · Display · Wi-Fi · Bluetooth · Notifications · Battery · Clock · Profile"
+          ]
+        ],
+        "notch": {
+          "settings": "machines/mac/quickshell/settings.json",
+          "screen": 2000,
+          "bar": 48
+        }
+      }
+    ],
+    "featured": [
+      "audio",
+      "weather",
+      "bell",
+      "music",
+      "power",
+      "clock"
+    ],
+    "themes": {
+      "lead": "Each theme is one theme.json. The bar, the panels, Hyprland and the terminals all take their colours from it.",
+      "shot": "weather",
+      "swatches": [
+        "background",
+        "raised",
+        "text",
+        "muted",
+        "accent",
+        "green"
+      ]
+    },
+    "poster": "lock",
+    "steps": [
+      {
+        "title": "Clone",
+        "code": "git clone https://github.com/NoelEmaas/hyprland-dotfiles.git ~/.dotfiles",
+        "about": "Needs an up-to-date Arch-based system with git and sudo. Anywhere works; ~/.dotfiles is the usual place."
+      },
+      {
+        "title": "Run the installer",
+        "code": "cd ~/.dotfiles && ./install.sh",
+        "about": "Installs the packages, backs up what it replaces and links the config with Stow. Safe to run again."
+      },
+      {
+        "title": "Log in",
+        "code": "Log out, then choose Hyprland",
+        "about": "Log out and pick Hyprland, or Hyprland (uwsm), at your login screen."
+      }
+    ]
+  },
+  "gallery": {
+    "heading": "Gallery",
+    "lead": "Every part of the desktop, rendered from the shell itself with made-up data."
+  },
+  "groups": [
+    {
+      "id": "bar",
+      "title": "Bar",
+      "shape": "strip",
+      "parts": [
+        {
+          "shot": "bar-pc",
+          "title": "Bar · Desktop",
+          "about": "The clock sits in the centre."
+        },
+        {
+          "shot": "bar-mac",
+          "title": "Bar · MacBook",
+          "about": "Music and weather sit either side of the notch, and the clock moves right."
+        }
+      ]
+    },
+    {
+      "id": "panels",
+      "title": "Panels",
+      "shape": "panel",
+      "parts": [
+        {
+          "shot": "audio",
+          "title": "Sound",
+          "about": "Outputs, inputs and per-app volume."
+        },
+        {
+          "shot": "network",
+          "title": "Wi-Fi",
+          "about": "Networks, speed and connection details."
+        },
+        {
+          "shot": "bluetooth",
+          "title": "Bluetooth",
+          "about": "Connect, pair and see battery levels."
+        },
+        {
+          "shot": "music",
+          "title": "Music",
+          "about": "Every player, with a seek bar."
+        },
+        {
+          "shot": "weather",
+          "title": "Weather",
+          "about": "Hourly and five-day forecast."
+        },
+        {
+          "shot": "clock",
+          "title": "Calendar",
+          "about": "The month, and how far the year has gone."
+        },
+        {
+          "shot": "bell",
+          "title": "Notifications",
+          "about": "Grouped by what needs you.",
+          "keys": "Super + N"
+        },
+        {
+          "shot": "profile",
+          "title": "Profile",
+          "about": "Do not disturb, appearance and power."
+        },
+        {
+          "shot": "monitor",
+          "title": "Display",
+          "about": "Brightness, scale, resolution and layout."
+        },
+        {
+          "shot": "power",
+          "title": "Battery",
+          "about": "A day of history and power profiles."
+        },
+        {
+          "shot": "toasts",
+          "title": "Toasts",
+          "about": "Pop-ups that stack and expire."
+        },
+        {
+          "shot": "osd",
+          "title": "Volume OSD",
+          "about": "Volume and brightness feedback."
+        }
+      ],
+      "opens": "Its tile in the bar"
+    },
+    {
+      "id": "launchers",
+      "title": "Launchers",
+      "shape": "wide",
+      "parts": [
+        {
+          "shot": "launcher",
+          "title": "Launcher",
+          "about": "Apps, web apps, themes, capture, toggles and system actions.",
+          "keys": "Super + Space"
+        },
+        {
+          "shot": "clipboard",
+          "title": "Clipboard",
+          "about": "Searchable history, text and images.",
+          "keys": "Super + Shift + V"
+        }
+      ]
+    },
+    {
+      "id": "work",
+      "title": "Work sheets",
+      "shape": "wide",
+      "parts": [
+        {
+          "shot": "linear",
+          "title": "Linear",
+          "about": "Your issues by status, search and quick status changes, without leaving the desktop.",
+          "keys": "Super + Shift + L",
+          "controls": [
+            [
+              "↵",
+              "Open an issue in place"
+            ],
+            [
+              "/",
+              "Search the list"
+            ],
+            [
+              "S",
+              "Change status"
+            ],
+            [
+              "P",
+              "Change priority"
+            ]
+          ],
+          "needs": "A personal Linear API key, asked for once",
+          "settings": {
+            "linear": {
+              "statuses": [
+                "Todo",
+                "In Progress"
+              ]
+            }
+          }
+        },
+        {
+          "shot": "github",
+          "title": "GitHub",
+          "about": "Pull requests and checks.",
+          "keys": "Super + Shift + G"
+        },
+        {
+          "shot": "spotify",
+          "title": "Spotify",
+          "about": "Library, search and playback.",
+          "keys": "Super + M"
+        },
+        {
+          "shot": "localsend",
+          "title": "LocalSend",
+          "about": "Send to and receive from devices nearby.",
+          "keys": "Super + S"
+        }
+      ]
+    },
+    {
+      "id": "screens",
+      "title": "Full screen",
+      "shape": "screen",
+      "parts": [
+        {
+          "shot": "overview",
+          "title": "Overview",
+          "about": "Every workspace, with windows you can drag between them.",
+          "keys": "Super + Grave"
+        },
+        {
+          "shot": "switcher",
+          "title": "Switcher",
+          "about": "Recent windows, previewed.",
+          "keys": "Alt + Tab"
+        },
+        {
+          "shot": "session",
+          "title": "Session",
+          "about": "Lock, sleep, log out, restart or shut down.",
+          "keys": "Super + Escape"
+        },
+        {
+          "shot": "lock",
+          "title": "Lock",
+          "about": "The lock screen.",
+          "keys": "Super + Ctrl + L"
+        }
+      ]
+    }
+  ],
+  "docs": [
+    "install",
+    "settings",
+    "keys",
+    "themes",
+    "panels",
+    "layout",
+    "login-and-boot",
+    "double-rim",
+    "monitors",
+    "licence"
+  ]
+}

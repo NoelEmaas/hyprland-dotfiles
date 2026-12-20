@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-page="$page">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<base href="$root">
+<title>$heading</title>
+<meta name="description" content="$description">
+<meta property="og:title" content="$title">
+<meta property="og:description" content="$description">
+<meta property="og:image" content="shots/$preview.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css">
+<script src="site.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="name" href="index.html">$name</a>
+    <nav>
+      <a class="nav-gallery" href="gallery.html">Gallery</a>
+      <a class="nav-docs" href="docs/$first_doc.html">Docs</a>
+      <a href="$repository">GitHub</a>
+    </nav>
+    <span class="divider" aria-hidden="true"></span>
+    <span class="themes" role="group" aria-label="Theme">$themes</span>
+  </div>
+</header>
+$content
+<footer class="bottom wrap">
+  <span>$name · <a href="docs/licence.html">MIT</a></span>
+  <span>Screenshots are rendered from the shell itself, with made-up data.</span>
+</footer>
+</body>
+</html>

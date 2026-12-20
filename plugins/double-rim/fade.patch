@@ -1,0 +1,162 @@
+diff --git i/borders-plus-plus/borderDeco.cpp w/borders-plus-plus/borderDeco.cpp
+index 6e85375..b808c80 100644
+--- i/borders-plus-plus/borderDeco.cpp
++++ w/borders-plus-plus/borderDeco.cpp
+@@ -6,6 +6,12 @@
+ #include <hyprland/src/desktop/view/window/Window.hpp>
+ #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+ #include <hyprland/src/render/Renderer.hpp>
++#include <hyprland/src/config/ConfigValue.hpp>
++#include <hyprland/src/desktop/state/FocusState.hpp>
++#include <hyprland/src/desktop/state/WindowState.hpp>
++#include <hyprland/src/desktop/view/Group.hpp>
++#include <hyprland/src/desktop/view/window/WindowGroupMembership.hpp>
++#include <vector>
+ #include <hyprutils/memory/Casts.hpp>
+ using namespace Hyprutils::Memory;
+ using namespace Render::GL;
+@@ -16,6 +22,42 @@ static size_t borderCount() {
+     return std::clamp<Config::INTEGER>(vars.addBorders->value(), 0, static_cast<Config::INTEGER>(vars.borderSizes.size()));
+ }
+ 
++static int innerBorderSize() {
++    return std::max<Config::INTEGER>(vars.innerBorderSize->value(), 0);
++}
++
++static Config::CGradientValueData innerGradient(PHLWINDOW PWINDOW) {
++    static auto PACTIVECOL              = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
++    static auto PINACTIVECOL            = CConfigValue<Config::IComplexConfigValue>("general:col.inactive_border");
++    static auto PNOGROUPACTIVECOL       = CConfigValue<Config::IComplexConfigValue>("general:col.nogroup_border_active");
++    static auto PNOGROUPINACTIVECOL     = CConfigValue<Config::IComplexConfigValue>("general:col.nogroup_border");
++    static auto PGROUPACTIVECOL         = CConfigValue<Config::IComplexConfigValue>("group:col.border_active");
++    static auto PGROUPINACTIVECOL       = CConfigValue<Config::IComplexConfigValue>("group:col.border_inactive");
++    static auto PGROUPACTIVELOCKEDCOL   = CConfigValue<Config::IComplexConfigValue>("group:col.border_locked_active");
++    static auto PGROUPINACTIVELOCKEDCOL = CConfigValue<Config::IComplexConfigValue>("group:col.border_locked_inactive");
++
++    auto* const ACTIVECOL              = sc<Config::CGradientValueData*>(PACTIVECOL.ptr());
++    auto* const INACTIVECOL            = sc<Config::CGradientValueData*>(PINACTIVECOL.ptr());
++    auto* const NOGROUPACTIVECOL       = sc<Config::CGradientValueData*>(PNOGROUPACTIVECOL.ptr());
++    auto* const NOGROUPINACTIVECOL     = sc<Config::CGradientValueData*>(PNOGROUPINACTIVECOL.ptr());
++    auto* const GROUPACTIVECOL         = sc<Config::CGradientValueData*>(PGROUPACTIVECOL.ptr());
++    auto* const GROUPINACTIVECOL       = sc<Config::CGradientValueData*>(PGROUPINACTIVECOL.ptr());
++    auto* const GROUPACTIVELOCKEDCOL   = sc<Config::CGradientValueData*>(PGROUPACTIVELOCKEDCOL.ptr());
++    auto* const GROUPINACTIVELOCKEDCOL = sc<Config::CGradientValueData*>(PGROUPINACTIVELOCKEDCOL.ptr());
++
++    const bool  GROUPED     = !!PWINDOW->grouping().group();
++    const bool  GROUPLOCKED = GROUPED ? PWINDOW->grouping().group()->locked() || Desktop::windowState()->groupsLocked() : Desktop::windowState()->groupsLocked();
++    const bool  DENY        = PWINDOW->grouping().rules() & Desktop::View::GROUP_DENY;
++
++    if (PWINDOW == Desktop::focusState()->window()) {
++        const auto* const COL = !GROUPED ? (!DENY ? ACTIVECOL : NOGROUPACTIVECOL) : (GROUPLOCKED ? GROUPACTIVELOCKEDCOL : GROUPACTIVECOL);
++        return PWINDOW->m_ruleApplicator->activeBorderColor().valueOr(*COL);
++    }
++
++    const auto* const COL = !GROUPED ? (!DENY ? INACTIVECOL : NOGROUPINACTIVECOL) : (GROUPLOCKED ? GROUPINACTIVELOCKEDCOL : GROUPINACTIVECOL);
++    return PWINDOW->m_ruleApplicator->inactiveBorderColor().valueOr(*COL);
++}
++
+ CBordersPlusPlus::CBordersPlusPlus(PHLWINDOW pWindow) : IHyprWindowDecoration(pWindow), m_pWindow(pWindow) {
+     m_lastWindowPos  = pWindow->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+     m_lastWindowSize = pWindow->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+@@ -35,7 +77,7 @@ SDecorationPositioningInfo CBordersPlusPlus::getPositioningInfo() {
+     info.edges    = DECORATION_EDGE_BOTTOM | DECORATION_EDGE_LEFT | DECORATION_EDGE_RIGHT | DECORATION_EDGE_TOP;
+ 
+     if (m_fLastThickness == 0) {
+-        double size = 0;
++        double size = innerBorderSize();
+ 
+         for (size_t i = 0; i < borderCount(); ++i) {
+             size += vars.borderSizes[i]->value();
+@@ -78,6 +120,11 @@ void CBordersPlusPlus::draw(Render::CRenderContext& ctx, PHLMONITOR pMonitor, fl
+ 
+     CBorderPPPassElement::SBorderPPData data;
+     data.deco = this;
++    data.a = a;
++
++    const auto& SIZEANIM = PWINDOW->sizeAnimation();
++    if (SIZEANIM && SIZEANIM->isBeingAnimated() && !PWINDOW->presentation().animatingIn())
++        data.a *= std::clamp((SIZEANIM->getPercent() - 0.5F) / 0.4F, 0.F, 1.F);
+ 
+     g_pHyprRenderer->addPassElement(ctx, makeUnique<CBorderPPPassElement>(data));
+ }
+@@ -91,7 +138,21 @@ void CBordersPlusPlus::drawPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor
+     const auto  BORDERS      = borderCount();
+     const auto  NATURALROUND = vars.naturalRounding->value();
+ 
+-    if (BORDERS < 1)
++    struct SRing {
++        int                        size;
++        Config::CGradientValueData gradient;
++    };
++    std::vector<SRing> rings;
++
++    if (innerBorderSize() > 0)
++        rings.push_back({innerBorderSize(), innerGradient(PWINDOW)});
++
++    for (size_t i = 0; i < BORDERS; ++i) {
++        const int SIZE = vars.borderSizes[i]->value() == -1 ? *PBORDERSIZE : vars.borderSizes[i]->value();
++        rings.push_back({SIZE, Config::CGradientValueData(CHyprColor{static_cast<uint64_t>(vars.borderColors[i]->value())})});
++    }
++
++    if (rings.empty())
+         return;
+ 
+     if (m_bAssignedGeometry.width < m_seExtents.topLeft.x + 1 || m_bAssignedGeometry.height < m_seExtents.topLeft.y + 1)
+@@ -114,16 +175,15 @@ void CBordersPlusPlus::drawPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor
+ 
+     double fullThickness = 0;
+ 
+-    for (size_t i = 0; i < BORDERS; ++i) {
+-        const int THISBORDERSIZE = vars.borderSizes[i]->value() == -1 ? *PBORDERSIZE : vars.borderSizes[i]->value();
+-        fullThickness += THISBORDERSIZE;
++    for (const auto& ring : rings) {
++        fullThickness += ring.size;
+     }
+ 
+     fullBox.expand(-fullThickness).scale(pMonitor->m_scale).round();
+ 
+-    for (size_t i = 0; i < BORDERS; ++i) {
+-        const int PREVBORDERSIZESCALED = i == 0 ? 0 : (vars.borderSizes[i - 1]->value() == -1 ? *PBORDERSIZE : vars.borderSizes[i - 1]->value()) * pMonitor->m_scale;
+-        const int THISBORDERSIZE       = vars.borderSizes[i]->value() == -1 ? *PBORDERSIZE : vars.borderSizes[i]->value();
++    for (size_t i = 0; i < rings.size(); ++i) {
++        const int PREVBORDERSIZESCALED = i == 0 ? 0 : rings[i - 1].size * pMonitor->m_scale;
++        const int THISBORDERSIZE       = rings[i].size;
+ 
+         if (i != 0) {
+             rounding += rounding == 0 ? 0 : PREVBORDERSIZESCALED;
+@@ -138,7 +198,7 @@ void CBordersPlusPlus::drawPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor
+ 
+         g_pHyprOpenGL->scissor(ctx, nullptr);
+ 
+-        g_pHyprOpenGL->renderBorder(ctx, fullBox, Config::CGradientValueData(CHyprColor{static_cast<uint64_t>(vars.borderColors[i]->value())}),
++        g_pHyprOpenGL->renderBorder(ctx, fullBox, rings[i].gradient,
+                                     CHyprOpenGLImpl::SBorderRenderData{.round         = NATURALROUND ? sc<int>(ORIGINALROUND) : sc<int>(rounding),
+                                                                        .roundingPower = ROUNDINGPOWER,
+                                                                        .borderSize    = THISBORDERSIZE,
+diff --git i/borders-plus-plus/globals.hpp w/borders-plus-plus/globals.hpp
+index 8c2c707..6c486c2 100644
+--- i/borders-plus-plus/globals.hpp
++++ w/borders-plus-plus/globals.hpp
+@@ -12,6 +12,7 @@ inline HANDLE PHANDLE = nullptr;
+ struct SVars {
+     SP<Config::Values::CIntValue>                  addBorders;
+     SP<Config::Values::CBoolValue>                 naturalRounding;
++    SP<Config::Values::CIntValue>                  innerBorderSize;
+     std::array<SP<Config::Values::CColorValue>, 9> borderColors;
+     std::array<SP<Config::Values::CIntValue>, 9>   borderSizes;
+ };
+diff --git i/borders-plus-plus/main.cpp w/borders-plus-plus/main.cpp
+index 9f17628..b6e12e5 100644
+--- i/borders-plus-plus/main.cpp
++++ w/borders-plus-plus/main.cpp
+@@ -46,6 +46,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     HyprlandAPI::addConfigValueV2(PHANDLE, vars.addBorders);
+     HyprlandAPI::addConfigValueV2(PHANDLE, vars.naturalRounding);
+ 
++    vars.innerBorderSize = makeShared<Config::Values::CIntValue>("plugin:borders-plus-plus:inner_border_size", "Width of an innermost ring in Hyprland's border colours", 0,
++                                                                 Config::Values::SIntValueOptions{.min = 0, .max = 20});
++    HyprlandAPI::addConfigValueV2(PHANDLE, vars.innerBorderSize);
++
+     static std::array<std::string, 9> borderColorNames;
+     static std::array<std::string, 9> borderSizeNames;
+ 

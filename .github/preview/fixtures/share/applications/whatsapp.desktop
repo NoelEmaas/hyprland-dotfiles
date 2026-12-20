@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=WhatsApp
+Comment=Web app
+Exec=chromium --app=https://web.whatsapp.com
+Icon=whatsapp
+Terminal=false

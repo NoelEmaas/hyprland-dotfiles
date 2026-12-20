@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# usage: github-panel repos|prs|pr|annotation|open ...  (preview fake: invented repositories, no gh, no network)
+import json, sys, time
+
+NOW = time.time()
+ME = "arivera"
+REPO = "brightfold/api"
+
+
+def iso(minutes_ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - minutes_ago * 60))
+
+
+def check(n, name, workflow, state, started, took=None):
+    completed = iso(started - took) if took is not None else ""
+    return {"kind": "run", "id": 880100 + n, "run": 61000 + n // 10, "name": name, "workflow": workflow, "event": "pull_request",
+            "state": state, "started": iso(started), "completed": completed,
+            "url": "https://github.com/%s/actions/runs/%d/job/%d" % (REPO, 61000 + n // 10, 880100 + n)}
+
+
+def suite(lint="pass", unit="pass", integration="pass", started=40):
+    states = {"pass": 2.2, "fail": 1.4, "run": None, "queued": None}
+    return [
+        check(11, "lint", "CI", lint, started, states[lint]),
+        check(12, "typecheck", "CI", "pass", started, 1.1),
+        check(13, "unit (node 22)", "CI", unit, started, states[unit] and 3.6),
+        check(14, "unit (node 24)", "CI", unit, started, states[unit] and 3.9),
+        check(21, "integration", "CI", integration, started - 1, states[integration] and 6.8),
+        check(31, "build image", "Release", "pass", started, 4.3),
+        check(41, "CodeQL", "Security", "pass", started, 5.2),
+    ]
+
+
+def pr(n, title, author, head, updated, **extra):
+    base = {"n": n, "title": title, "url": "https://github.com/%s/pull/%d" % (REPO, n), "draft": False, "state": "open",
+            "author": author, "mine": author == ME, "updated": iso(updated), "created": iso(updated + 900),
+            "merged": "", "closed": "", "head": head, "base": "main", "headOwner": "brightfold", "comments": 0,
+            "headSha": "%040x" % (0x5eed0000 + n), "commits": 3, "mergeable": "MERGEABLE", "mergeState": "CLEAN",
+            "review": "", "canUpdate": True, "auto": False, "requested": [], "reviewMe": False, "approved": [],
+            "changes": [], "pushed": iso(updated), "checks": suite()}
+    base.update(extra)
+    base["reviewMe"] = ME in base["requested"]
+    return base
+
+
+def closed(n, title, author, head, minutes, state):
+    return {"n": n, "title": title, "url": "https://github.com/%s/pull/%d" % (REPO, n), "draft": False, "state": state,
+            "author": author, "mine": author == ME, "updated": iso(minutes), "created": iso(minutes + 2000),
+            "merged": iso(minutes) if state == "merged" else "", "closed": iso(minutes), "head": head, "base": "main",
+            "headOwner": "brightfold", "comments": 2}
+
+
+def pulls():
+    opened = [
+        pr(2381, "Per-workspace rate limits for the export endpoint", ME, "alex/plt-412-export-limits", 3,
+           comments=4, commits=6, mergeState="BLOCKED", review="REVIEW_REQUIRED", requested=["mira-ok", "tobiasl"],
+           checks=[c for c in suite(unit="run", integration="queued", started=3) if c["workflow"] == "CI" and c["name"] != "unit (node 24)"]),
+        pr(2377, "Paginate audit log responses", ME, "alex/plt-399-audit-pagination", 48,
+           comments=2, review="APPROVED", approved=["priya-r"]),
+        pr(2374, "Update dependency grpc-js to v1.14", "renovate", "renovate/grpc-js-1.x", 95,
+           checks=suite(lint="fail", started=95), commits=1, mergeState="UNSTABLE"),
+        pr(2369, "Drop TLS 1.1 on the edge proxies", "mira-ok", "mira/edge-tls-floor", 160,
+           comments=7, review="REVIEW_REQUIRED", requested=[ME], mergeState="BLOCKED"),
+        pr(2360, "Trace background jobs with OpenTelemetry", "jonah-b", "jonah/otel-jobs", 300,
+           draft=True, comments=1, mergeState="DRAFT"),
+        pr(2352, "Fix flaky billing webhook test", "tobiasl", "tobias/billing-webhook-flake", 1440,
+           comments=5, review="CHANGES_REQUESTED", changes=[ME], mergeState="BLOCKED"),
+    ]
+    done = [
+        closed(2380, "Fix the export schema in the OpenAPI spec", ME, "alex/openapi-export-fix", 140, "merged"),
+        closed(2371, "Try a shared Redis pool for sessions", "tobiasl", "tobias/redis-pool", 600, "closed"),
+    ]
+    return {"viewer": ME, "repo": REPO, "url": "https://github.com/" + REPO, "owner": "brightfold", "write": True,
+            "methods": ["squash", "rebase"], "autoMerge": True, "deleteOnMerge": True, "openCount": len(opened),
+            "open": opened, "closed": done, "closedCount": len(done), "at": int(NOW)}
+
+
+def repos():
+    rows = [("brightfold/api", 3, 6, True, 5), ("brightfold/web", 40, 4, True, 90), ("brightfold/infra", 300, 2, True, None),
+            ("arivera/dotfiles", 1500, 0, False, 1500), ("brightfold/design-tokens", 4000, 1, False, None)]
+    out = []
+    for name, pushed, count, private, active in rows:
+        item = {"repo": name, "pushed": iso(pushed), "private": private, "open": count}
+        if active is not None:
+            item["active"] = iso(active)
+        out.append(item)
+    return out
+
+
+def main(argv):
+    command = argv[0] if argv else ""
+    if command == "repos":
+        print(json.dumps(repos()))
+    elif command == "prs" and argv[1:] == [REPO]:
+        print(json.dumps(pulls()))
+    elif command == "pr" and len(argv) == 3:
+        found = [p for p in pulls()["open"] if str(p["n"]) == argv[2]]
+        print(json.dumps(found[0] if found else {}))
+    elif command == "annotation":
+        print(json.dumps({"lines": ["src/export/limits.ts:42 › no-unused-vars", "'bucket' is assigned a value but never used"]}))
+    elif command in ("open", "merge", "ready", "draft", "reopen", "close", "rerun"):
+        return
+    else:
+        print("That repository isn’t there, or you can’t see it", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

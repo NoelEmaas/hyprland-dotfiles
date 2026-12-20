@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+ART = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "preview-art")
+
+INTROSPECTION = """
+<node>
+  <interface name="org.mpris.MediaPlayer2">
+    <method name="Raise"/>
+    <method name="Quit"/>
+    <property name="CanQuit" type="b" access="read"/>
+    <property name="CanRaise" type="b" access="read"/>
+    <property name="HasTrackList" type="b" access="read"/>
+    <property name="Identity" type="s" access="read"/>
+    <property name="DesktopEntry" type="s" access="read"/>
+    <property name="SupportedUriSchemes" type="as" access="read"/>
+    <property name="SupportedMimeTypes" type="as" access="read"/>
+  </interface>
+  <interface name="org.mpris.MediaPlayer2.Player">
+    <method name="Next"/>
+    <method name="Previous"/>
+    <method name="Pause"/>
+    <method name="PlayPause"/>
+    <method name="Stop"/>
+    <method name="Play"/>
+    <method name="Seek"><arg direction="in" name="Offset" type="x"/></method>
+    <method name="SetPosition"><arg direction="in" name="TrackId" type="o"/><arg direction="in" name="Position" type="x"/></method>
+    <method name="OpenUri"><arg direction="in" name="Uri" type="s"/></method>
+    <signal name="Seeked"><arg name="Position" type="x"/></signal>
+    <property name="PlaybackStatus" type="s" access="read"/>
+    <property name="LoopStatus" type="s" access="readwrite"/>
+    <property name="Rate" type="d" access="readwrite"/>
+    <property name="Shuffle" type="b" access="readwrite"/>
+    <property name="Metadata" type="a{sv}" access="read"/>
+    <property name="Volume" type="d" access="readwrite"/>
+    <property name="Position" type="x" access="read"/>
+    <property name="MinimumRate" type="d" access="read"/>
+    <property name="MaximumRate" type="d" access="read"/>
+    <property name="CanGoNext" type="b" access="read"/>
+    <property name="CanGoPrevious" type="b" access="read"/>
+    <property name="CanPlay" type="b" access="read"/>
+    <property name="CanPause" type="b" access="read"/>
+    <property name="CanSeek" type="b" access="read"/>
+    <property name="CanControl" type="b" access="read"/>
+  </interface>
+</node>
+"""
+
+PLAYERS = [
+    {
+        "bus": "org.mpris.MediaPlayer2.spotify",
+        "identity": "Spotify",
+        "entry": "spotify",
+        "playing": True,
+        "title": "Glass Harbor",
+        "artist": "Night Tram",
+        "album": "Low Tide Lights",
+        "length": 232,
+        "position": 87,
+        "volume": 0.72,
+        "art": ("#FF8A5B", "#5B2A86", "#FFD27A"),
+    },
+    {
+        "bus": "org.mpris.MediaPlayer2.firefox.instance_1_84",
+        "identity": "Firefox",
+        "entry": "firefox",
+        "playing": False,
+        "title": "How suspension bridges are load tested",
+        "artist": "Field Notes",
+        "album": "",
+        "length": 914,
+        "position": 402,
+        "volume": None,
+        "art": ("#2BC0A4", "#1D3B6E", "#E9F7F2"),
+    },
+]
+
+
+def paint(path, colors):
+    top, bottom, sun = colors
+    subprocess.run([
+        "magick", "-size", "600x600", f"gradient:{top}-{bottom}",
+        "(", "-size", "600x600", "xc:none", "-fill", sun, "-draw", "circle 300,330 300,190", ")",
+        "-composite",
+        "(", "-size", "600x600", "xc:none", "-fill", "rgba(20,10,40,0.55)",
+        "-draw", "rectangle 0,360 600,600",
+        "-fill", "rgba(255,255,255,0.35)",
+        "-draw", "rectangle 170,392 430,398", "-draw", "rectangle 210,430 390,435",
+        "-draw", "rectangle 250,466 350,470", ")",
+        "-composite", path,
+    ], check=True)
+
+
+def connect():
+    address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
+    flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+    connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+    connection.connect("closed", lambda *_: loop.quit())
+    return connection
+
+
+class Player:
+    def __init__(self, spec, index):
+        self.spec = spec
+        self.started = time.monotonic()
+        self.art = f"{ART}/cover-{index}.png"
+        paint(self.art, spec["art"])
+        connection = connect()
+        info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
+        for interface in info.interfaces:
+            connection.register_object("/org/mpris/MediaPlayer2", interface, self.call, self.get, None)
+        Gio.bus_own_name_on_connection(connection, spec["bus"], Gio.BusNameOwnerFlags.NONE, None, None)
+
+    def call(self, connection, sender, path, interface, method, parameters, invocation):
+        invocation.return_value(None)
+
+    def position(self):
+        offset = time.monotonic() - self.started if self.spec["playing"] else 0
+        return int((self.spec["position"] + offset) * 1_000_000)
+
+    def metadata(self):
+        spec = self.spec
+        data = {
+            "mpris:trackid": GLib.Variant("o", "/org/mpris/MediaPlayer2/track/1"),
+            "mpris:length": GLib.Variant("x", spec["length"] * 1_000_000),
+            "mpris:artUrl": GLib.Variant("s", f"file://{self.art}"),
+            "xesam:title": GLib.Variant("s", spec["title"]),
+            "xesam:artist": GLib.Variant("as", [spec["artist"]]),
+        }
+        if spec["album"]:
+            data["xesam:album"] = GLib.Variant("s", spec["album"])
+        return data
+
+    def get(self, connection, sender, path, interface, name):
+        spec = self.spec
+        values = {
+            "CanQuit": ("b", False), "CanRaise": ("b", True), "HasTrackList": ("b", False),
+            "Identity": ("s", spec["identity"]), "DesktopEntry": ("s", spec["entry"]),
+            "SupportedUriSchemes": ("as", []), "SupportedMimeTypes": ("as", []),
+            "PlaybackStatus": ("s", "Playing" if spec["playing"] else "Paused"),
+            "LoopStatus": ("s", "Playlist"), "Rate": ("d", 1.0), "Shuffle": ("b", False),
+            "Metadata": ("a{sv}", self.metadata()), "Position": ("x", self.position()),
+            "MinimumRate": ("d", 1.0), "MaximumRate": ("d", 1.0),
+            "CanGoNext": ("b", True), "CanGoPrevious": ("b", True), "CanPlay": ("b", True),
+            "CanPause": ("b", True), "CanSeek": ("b", True), "CanControl": ("b", True),
+        }
+        if spec["volume"] is not None:
+            values["Volume"] = ("d", spec["volume"])
+        kind, value = values.get(name, (None, None))
+        return GLib.Variant(kind, value) if kind else None
+
+
+os.makedirs(ART, exist_ok=True)
+loop = GLib.MainLoop()
+GLib.timeout_add_seconds(70, loop.quit)
+players = [Player(spec, index) for index, spec in enumerate(PLAYERS)]
+loop.run()

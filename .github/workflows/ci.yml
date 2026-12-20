@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git jq python python-pyflakes python-pytest openssl shellcheck luacheck actionlint
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Workflows pass actionlint
+        run: actionlint .github/workflows/*.yml
+
+      - name: JSON files parse
+        run: |
+          find . -name '*.json' -not -path './.git/*' -print0 | xargs -0 -n1 jq empty
+
+      - name: Shell scripts pass shellcheck
+        shell: bash
+        run: |
+          mapfile -t scripts < <(grep -rlE '^#!/(usr/)?bin/(env )?(ba)?sh|^# shellcheck shell=(ba)?sh' --exclude-dir=.git . | sort)
+          shellcheck --exclude=SC1091 "${scripts[@]}"
+
+      - name: Python compiles and passes pyflakes
+        shell: bash
+        run: |
+          mapfile -t sources < <({ find . -name '*.py' -not -path './.git/*'; grep -rlE '^#!/usr/bin/(env )?python3' --exclude-dir=.git .; } | sort -u)
+          python -m py_compile "${sources[@]}"
+          python -m pyflakes "${sources[@]}"
+
+      - name: Panel helpers pass their tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m pytest -p no:cacheprovider -q .github/helper-tests
+
+      - name: Lua config passes luacheck
+        shell: bash
+        run: |
+          mapfile -t sources < <(find .config/hypr machines system/login -name '*.lua' | sort)
+          luacheck --config .github/hypr-check/luacheckrc --codes "${sources[@]}"
+
+      - name: Preview overrides replace only the allowed stand-ins
+        run: .github/preview/check-overrides.sh
+
+      - name: No panel file shadows a shared ui file
+        shell: bash
+        run: |
+          cd .config/quickshell
+          names() { find "$@" -name '*.qml' -printf '%f\n' | sort -u; }
+          clashes="$(comm -12 <(names ui) <(names panels services bar/widgets))"
+          [[ -z $clashes ]] || { echo "$clashes"; exit 1; }
+
+  config:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed jq hyprland quickshell qt6-svg qt6-declarative ttf-dejavu
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Hyprland config verifies for every theme and machine
+        run: |
+          useradd --create-home checker
+          runuser -u checker -- .github/hypr-check/run.sh
+
+      - name: QML compiles
+        run: |
+          .github/qml-check/run.sh .config/quickshell
+          .github/qml-check/run.sh system/login/ui
+
+  install:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed hyprland jq stow sudo
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install, reinstall and uninstall round trip
+        run: |
+          useradd --create-home tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
+          runuser -u tester -- .github/install-check/run.sh

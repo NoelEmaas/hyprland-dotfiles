@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LocalSend
+GenericName=File sharing
+Comment=Share files to nearby devices
+Exec=localsend_app
+Icon=localsend
+Terminal=false
+Keywords=share;transfer;

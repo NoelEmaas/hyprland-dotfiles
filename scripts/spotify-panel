@@ -1,0 +1,986 @@
+#!/usr/bin/env python3
+import base64
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+from panel import (HOME, PanelError, atomic_write, clip, download_image, out, read_dict, remove_quietly, settings,
+                   write_private, xdg, xdg_open)
+
+STATE_DIR = xdg("XDG_STATE_HOME", ".local/state") + "/spotify-panel"
+CACHE_DIR = xdg("XDG_CACHE_HOME", ".cache") + "/spotify-panel"
+CONFIG = STATE_DIR + "/config.json"
+TOKEN = STATE_DIR + "/token.json"
+LOCAL_DEVICE = STATE_DIR + "/local-device.json"
+HOME_CACHE = CACHE_DIR + "/home.json"
+COVERS = CACHE_DIR + "/covers"
+
+API = "https://api.spotify.com/v1"
+ACCOUNTS = "https://accounts.spotify.com"
+DASHBOARD = "https://developer.spotify.com/dashboard"
+SCOPES = " ".join([
+    "user-read-playback-state", "user-modify-playback-state", "user-read-currently-playing",
+    "user-library-read", "user-library-modify", "user-read-recently-played",
+    "playlist-read-private", "playlist-read-collaborative",
+])
+START_ON = ("this-pc", "last", "ask")
+REPEAT_STATES = ("off", "context", "track")
+HELP = ("-h", "--help", "help")
+LIMIT_SEARCH = 10
+PAGE = 50
+JUMP_BACK = 6
+MAX_PLAY_URIS = 100
+DEFAULT_PORT = 8898
+DEFAULT_LAUNCHER = "spotify-launcher"
+IMAGE_HOSTS = (".scdn.co", ".spotifycdn.com")
+COVER_CAP = 2 * 1024 * 1024
+COVER_WORKERS = 8
+UNKNOWN_WIDTH = 640
+DEVICE_WAIT = 30
+LINK_RE = re.compile(r"spotify:[a-z]+(:[A-Za-z0-9]+)+")
+TRACK_RE = re.compile(r"spotify:track:[A-Za-z0-9]+")
+CLIENT_ID_RE = re.compile(r"[0-9a-fA-F]{32}")
+OPEN_ID_RE = re.compile(r"[A-Za-z0-9]{1,64}|liked")
+PLAYLIST_HEAD_FIELDS = "id,uri,name,images,owner(id),items(total),tracks(total)"
+USAGE = """usage: spotify-panel COMMAND [ARGS]
+
+Every command prints one JSON object; a failure is {"error": CODE, "message": TEXT}.
+
+  status                                   set up? signed in? as whom?
+  setup [--client-id ID] [--start-on this-pc|last|ask]
+  login                                    sign in in the browser (PKCE)
+  logout                                   forget the sign-in
+  home                                     jump back in, your playlists, counts
+  section liked|playlists|albums|recent [OFFSET]
+  search QUERY [all|track|album|artist|playlist] [OFFSET]
+  open album|playlist|artist|liked ID
+  now                                      what is playing, and where
+  devices                                  devices Spotify can see
+  play [--context URI] [--uri URI] [--offset N|URI] [--device ID]
+  pause | resume | toggle | next | prev
+  seek MS | shuffle on|off | repeat off|context|track
+  queue URI
+  transfer DEVICE_ID
+  app [show]                               start the Spotify app out of sight, or show it
+
+The Client ID and the sign-in are kept in ~/.local/state/spotify-panel, readable only by you.
+Settings from ~/.config/quickshell/settings.json, key "spotify": port, launcher."""
+
+
+def port():
+    value = settings("spotify").get("port")
+    return value if isinstance(value, int) and 1024 <= value <= 65535 else DEFAULT_PORT
+
+
+def launcher():
+    value = settings("spotify").get("launcher")
+    return value if isinstance(value, str) and value.strip() else DEFAULT_LAUNCHER
+
+
+def read_config():
+    return read_dict(CONFIG)
+
+
+def write_config(config):
+    kept = {key: config[key] for key in ("client_id", "start_on") if key in config}
+    write_private(CONFIG, json.dumps(kept), tighten_dir=False)
+
+
+def redirect_uri():
+    return "http://127.0.0.1:%d/callback" % port()
+
+
+def read_token():
+    return read_dict(TOKEN) or None
+
+
+def write_token(token):
+    write_private(TOKEN, json.dumps(token), tighten_dir=False)
+
+
+def error_body(error):
+    try:
+        return json.loads(error.read() or b"{}")
+    except ValueError:
+        return {}
+
+
+def post_form(url, fields):
+    data = urllib.parse.urlencode(fields).encode()
+    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as error:
+        body = error_body(error)
+        message = body.get("error_description") or body.get("error") or "Spotify refused the sign-in (%d)" % error.code
+        raise PanelError(message, "auth_failed")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise PanelError("Can't reach Spotify", "offline")
+
+
+def save_grant(grant, old=None):
+    token = dict(old or {})
+    token["access_token"] = grant["access_token"]
+    token["expires_at"] = int(time.time()) + int(grant.get("expires_in", 3600)) - 60
+    if grant.get("refresh_token"):
+        token["refresh_token"] = grant["refresh_token"]
+    write_token(token)
+    return token
+
+
+def client_id():
+    config = read_config()
+    if not config.get("client_id"):
+        raise PanelError("Add your Spotify app's Client ID first", "not_set_up")
+    return config["client_id"]
+
+
+def refresh_access(client):
+    token = read_token() or {}
+    if token.get("expires_at", 0) > time.time():
+        return token["access_token"]
+    try:
+        grant = post_form(ACCOUNTS + "/api/token", {
+            "grant_type": "refresh_token", "refresh_token": token.get("refresh_token", ""), "client_id": client})
+    except PanelError as error:
+        if error.code == "auth_failed":
+            raise PanelError("Spotify ended the sign-in. Sign in again", "signed_out")
+        raise
+    return save_grant(grant, token)["access_token"]
+
+
+def access_token():
+    client = client_id()
+    token = read_token()
+    if not token or not token.get("refresh_token"):
+        raise PanelError("Sign in with Spotify", "signed_out")
+    if token.get("expires_at", 0) > time.time():
+        return token["access_token"]
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(STATE_DIR + "/.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return refresh_access(client)
+
+
+def expire_token():
+    token = read_token() or {}
+    token["expires_at"] = 0
+    write_token(token)
+
+
+def api_error(status, body):
+    error = body.get("error") or {}
+    message = error.get("message") if isinstance(error, dict) else str(error)
+    reason = error.get("reason") if isinstance(error, dict) else None
+    if status == 429:
+        return PanelError("Spotify asks to slow down. Try again in a moment", "busy")
+    if status == 404 and (reason == "NO_ACTIVE_DEVICE" or "device" in (message or "").lower()):
+        return PanelError("No Spotify device is on", "no_device")
+    if status == 403:
+        return PanelError(message or "Spotify refused that", "refused", reason=reason)
+    return PanelError(message or "Spotify answered %d" % status, "api", status=status)
+
+
+def api_url(path, params):
+    url = path if path.startswith("https://") else API + path
+    if params:
+        query = urllib.parse.urlencode({key: value for key, value in params.items() if value is not None})
+        url += ("&" if "?" in url else "?") + query
+    return url
+
+
+def api(method, path, params=None, body=None, retry=True):
+    data = json.dumps(body).encode() if body is not None else (b"" if method in ("PUT", "POST") else None)
+    request = urllib.request.Request(api_url(path, params), data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+    request.add_unredirected_header("Authorization", "Bearer " + access_token())
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as error:
+        body_of_error = error_body(error)
+        if error.code == 401 and retry:
+            expire_token()
+            return api(method, path, params, body, retry=False)
+        raise api_error(error.code, body_of_error)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise PanelError("Can't reach Spotify", "offline")
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def width_of(picture, unknown=UNKNOWN_WIDTH):
+    return picture.get("width") or unknown
+
+
+def image(images, want=160):
+    best = None
+    for picture in images or []:
+        url = picture.get("url") or ""
+        host = urllib.parse.urlparse(url).hostname or ""
+        if not url.startswith("https://") or not host.endswith(IMAGE_HOSTS):
+            continue
+        width = width_of(picture)
+        if (best is None or (want <= width < width_of(best))
+                or (width_of(best) < want and width > width_of(best, unknown=0))):
+            best = picture
+    return best["url"] if best else ""
+
+
+def fetch_cover(url):
+    path = COVERS + "/" + hashlib.sha1(url.encode()).hexdigest() + ".jpg"
+    if os.path.exists(path):
+        return url, path
+    try:
+        saved = download_image(url, path, COVER_CAP, timeout=6, suffix=".%d.tmp" % os.getpid())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        saved = False
+    return url, path if saved else ""
+
+
+def rows_with_images(value, found):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "image" and isinstance(child, str) and child.startswith("https://"):
+                found.append(value)
+            else:
+                rows_with_images(child, found)
+    elif isinstance(value, list):
+        for child in value:
+            rows_with_images(child, found)
+    return found
+
+
+def local_covers(result):
+    found = rows_with_images(result, [])
+    if not found:
+        return result
+    os.makedirs(COVERS, exist_ok=True)
+    with ThreadPoolExecutor(COVER_WORKERS) as pool:
+        paths = dict(pool.map(fetch_cover, sorted({row["image"] for row in found})))
+    for row in found:
+        row["image"] = paths.get(row["image"], "")
+    return result
+
+
+def mmss(ms):
+    seconds = int((ms or 0) / 1000)
+    return "%d:%02d" % (seconds // 60, seconds % 60)
+
+
+def artists(people):
+    return ", ".join(clip(artist.get("name"), 80) for artist in (people or []) if artist)
+
+
+def track_row(track, sub=None, image_from=None):
+    if not track or track.get("type") not in (None, "track"):
+        return None
+    album = track.get("album") or image_from or {}
+    return {"kind": "track", "id": track.get("id") or "", "uri": track.get("uri") or "", "title": clip(track.get("name")),
+            "sub": clip(sub if sub is not None else artists(track.get("artists"))),
+            "image": image(album.get("images"), 64), "time": mmss(track.get("duration_ms")),
+            "playable": track.get("is_playable", True) is not False and bool(track.get("uri"))}
+
+
+def album_row(album, sub=None):
+    return {"kind": "album", "id": album.get("id") or "", "uri": album.get("uri") or "", "title": clip(album.get("name")),
+            "sub": clip(sub if sub is not None else artists(album.get("artists"))),
+            "year": (album.get("release_date") or "")[:4], "image": image(album.get("images")),
+            "total": album.get("total_tracks") or 0}
+
+
+def playlist_total(playlist):
+    for key in ("items", "tracks"):
+        value = playlist.get(key)
+        if isinstance(value, dict) and "total" in value:
+            return value.get("total") or 0
+    return 0
+
+
+def playlist_row(playlist):
+    total = playlist_total(playlist)
+    locked = ((playlist.get("owner") or {}).get("id") or "") == "spotify"
+    sub = "Made by Spotify" if locked else ("%d songs" % total if total != 1 else "1 song")
+    return {"kind": "playlist", "id": playlist.get("id") or "", "uri": playlist.get("uri") or "",
+            "title": clip(playlist.get("name")), "sub": sub, "image": image(playlist.get("images")), "total": total,
+            "locked": locked}
+
+
+def artist_row(artist):
+    return {"kind": "artist", "id": artist.get("id") or "", "uri": artist.get("uri") or "", "title": clip(artist.get("name")),
+            "sub": "Artist", "image": image(artist.get("images"))}
+
+
+def liked_row(total):
+    return {"kind": "liked", "id": "liked", "uri": "", "title": "Liked Songs",
+            "sub": "%d songs" % total, "image": "", "total": total}
+
+
+def ok_rows(rows):
+    return [row for row in rows if row]
+
+
+def number_rows(rows):
+    for index, row in enumerate(rows):
+        row["n"] = index + 1
+    return rows
+
+
+def total_of(path):
+    return (api("GET", path, {"limit": 1}) or {}).get("total", 0)
+
+
+def fetched_row(shape, path, params=None):
+    try:
+        return shape(api("GET", path, params) or {})
+    except PanelError:
+        return None
+
+
+def last_part(uri):
+    return uri.split(":")[-1]
+
+
+def jump_back_entry(item, playlist_rows, liked_total):
+    track = item.get("track") or {}
+    context = item.get("context") or {}
+    uri, kind = context.get("uri") or "", context.get("type") or ""
+    if kind == "collection" or uri.endswith(":collection"):
+        return "liked", liked_row(liked_total)
+    if kind == "playlist" and uri:
+        row = playlist_rows.get(uri)
+        if row is None:
+            row = fetched_row(playlist_row, "/playlists/" + last_part(uri), {"fields": PLAYLIST_HEAD_FIELDS})
+        return uri, row
+    if kind == "artist" and uri:
+        return uri, fetched_row(artist_row, "/artists/" + last_part(uri))
+    album = track.get("album") or {}
+    return album.get("uri") or track.get("uri"), album_row(album) if album else None
+
+
+def jump_back(recent, playlist_rows, liked_total):
+    rows, seen = [], set()
+    for item in recent.get("items") or []:
+        key, row = jump_back_entry(item, playlist_rows, liked_total)
+        if not key or key in seen or not row or not row.get("uri") and row.get("kind") != "liked":
+            continue
+        seen.add(key)
+        rows.append(row)
+        if len(rows) >= JUMP_BACK:
+            break
+    return rows
+
+
+def cmd_home():
+    recent = api("GET", "/me/player/recently-played", {"limit": PAGE}) or {}
+    playlists = api("GET", "/me/playlists", {"limit": PAGE}) or {}
+    liked_total = total_of("/me/tracks")
+    albums_total = total_of("/me/albums")
+    playlist_rows = [playlist_row(playlist) for playlist in playlists.get("items") or [] if playlist]
+    by_uri = {row["uri"]: row for row in playlist_rows}
+    return {"jump": jump_back(recent, by_uri, liked_total), "playlists": [liked_row(liked_total)] + playlist_rows,
+            "counts": {"liked": liked_total, "playlists": playlists.get("total", len(playlist_rows)), "albums": albums_total},
+            "at": int(time.time())}
+
+
+def page_of(path, offset):
+    return api("GET", path, {"limit": PAGE, "offset": offset}) or {}
+
+
+def section_liked(offset):
+    page = page_of("/me/tracks", offset)
+    return ok_rows(track_row(item.get("track")) for item in page.get("items") or []), page.get("total", 0)
+
+
+def section_albums(offset):
+    page = page_of("/me/albums", offset)
+    return [album_row(item.get("album") or {}) for item in page.get("items") or []], page.get("total", 0)
+
+
+def section_playlists(offset):
+    page = page_of("/me/playlists", offset)
+    rows = [playlist_row(playlist) for playlist in page.get("items") or [] if playlist]
+    if offset == 0:
+        rows = [liked_row(total_of("/me/tracks"))] + rows
+    return rows, page.get("total", 0)
+
+
+SECTIONS = {"liked": section_liked, "albums": section_albums, "playlists": section_playlists}
+
+
+def section_recent():
+    played = api("GET", "/me/player/recently-played", {"limit": PAGE}) or {}
+    rows, seen = [], set()
+    for item in played.get("items") or []:
+        track = item.get("track") or {}
+        if track.get("uri") in seen:
+            continue
+        seen.add(track.get("uri"))
+        rows.append(track_row(track))
+    return {"section": "recent", "rows": ok_rows(rows), "total": len(rows), "offset": 0}
+
+
+def cmd_section(which, offset=0):
+    offset = max(0, int(offset or 0))
+    if which in SECTIONS:
+        rows, total = SECTIONS[which](offset)
+        return {"section": which, "rows": rows, "total": total, "offset": offset}
+    if which == "recent":
+        return section_recent()
+    raise PanelError("Unknown section", "usage")
+
+
+SEARCH_TYPES = {"all": "track,album,artist,playlist", "track": "track", "album": "album",
+                "artist": "artist", "playlist": "playlist"}
+
+
+def search_groups(found, everything):
+    groups = []
+    artist_rows = [artist_row(artist) for artist in (found.get("artists") or {}).get("items") or [] if artist]
+    if everything and artist_rows:
+        groups.append({"name": "Top result", "kind": "top", "rows": artist_rows[:1]})
+    tracks = ok_rows(track_row(track) for track in (found.get("tracks") or {}).get("items") or [] if track)
+    if tracks:
+        groups.append({"name": "Songs", "kind": "track", "rows": tracks[:5] if everything else tracks,
+                       "more": (found.get("tracks") or {}).get("total", 0) > len(tracks)})
+    albums = [album_row(album, sub=artists(album.get("artists"))) for album in (found.get("albums") or {}).get("items") or [] if album]
+    if albums:
+        groups.append({"name": "Albums", "kind": "album", "rows": albums[:6] if everything else albums})
+    if artist_rows and not everything:
+        groups.append({"name": "Artists", "kind": "artist", "rows": artist_rows})
+    elif len(artist_rows) > 1:
+        groups.append({"name": "Artists", "kind": "artist", "rows": artist_rows[1:4]})
+    playlists = [playlist_row(playlist) for playlist in (found.get("playlists") or {}).get("items") or [] if playlist]
+    if playlists:
+        groups.append({"name": "Playlists", "kind": "playlist", "rows": playlists[:4] if everything else playlists})
+    return groups
+
+
+def cmd_search(query, scope="all", offset=0):
+    query = (query or "").strip()[:200]
+    if not query:
+        return {"query": "", "groups": []}
+    params = {"q": query, "type": SEARCH_TYPES.get(scope, SEARCH_TYPES["all"]), "limit": LIMIT_SEARCH,
+              "offset": max(0, int(offset or 0))}
+    found = api("GET", "/search", params) or {}
+    return {"query": query, "scope": scope, "offset": offset, "groups": search_groups(found, scope == "all")}
+
+
+def open_album(ident):
+    album = api("GET", "/albums/" + ident) or {}
+    tracks = (album.get("tracks") or {}).get("items") or []
+    rows = number_rows(ok_rows(track_row(track, image_from=album) for track in tracks))
+    minutes = round(sum(track.get("duration_ms") or 0 for track in tracks) / 60000)
+    head = album_row(album)
+    head["meta"] = "%s · %d songs, %d min" % (artists(album.get("artists")), len(rows), minutes)
+    head["label"] = "Album" + (" · " + head["year"] if head.get("year") else "")
+    return {"head": head, "rows": rows, "context": album.get("uri")}
+
+
+def open_playlist(ident):
+    playlist = api("GET", "/playlists/" + ident, {"fields": "id,uri,name,images,owner(id,display_name),items(total),tracks(total)"}) or {}
+    page = api("GET", "/playlists/%s/items" % ident, {"limit": 100}) or {}
+    rows = number_rows(ok_rows(track_row(item.get("item") or item.get("track")) for item in page.get("items") or []))
+    head = playlist_row(playlist)
+    head["label"] = "Playlist"
+    owner = clip((playlist.get("owner") or {}).get("display_name") or "", 80)
+    head["meta"] = "%s · %d songs" % (owner, playlist_total(playlist))
+    return {"head": head, "rows": rows, "context": playlist.get("uri")}
+
+
+def release_label(album):
+    kind = "Single" if album.get("album_type") == "single" else "Album"
+    return kind + (" · " + (album.get("release_date") or "")[:4] if album.get("release_date") else "")
+
+
+def open_artist(ident):
+    artist = api("GET", "/artists/" + ident) or {}
+    releases = api("GET", "/artists/%s/albums" % ident, {"limit": PAGE, "include_groups": "album,single"}) or {}
+    rows = [album_row(album, sub=release_label(album)) for album in releases.get("items") or [] if album]
+    head = artist_row(artist)
+    head["label"] = "Artist"
+    head["meta"] = "%d albums and singles" % len(rows)
+    return {"head": head, "rows": rows, "context": artist.get("uri")}
+
+
+def open_liked(ident):
+    liked = cmd_section("liked")
+    head = liked_row(liked["total"])
+    head["label"] = "Playlist"
+    head["meta"] = "%d songs you liked" % liked["total"]
+    return {"head": head, "rows": number_rows(liked["rows"]), "context": "liked"}
+
+
+OPENERS = {"album": open_album, "playlist": open_playlist, "artist": open_artist, "liked": open_liked}
+
+
+def cmd_open(kind, ident):
+    if not OPEN_ID_RE.fullmatch(ident or ""):
+        raise PanelError("Bad id", "usage")
+    if kind not in OPENERS:
+        raise PanelError("Open what?", "usage")
+    return OPENERS[kind](ident)
+
+
+def cmd_now():
+    player = api("GET", "/me/player", {"additional_types": "track,episode"})
+    if not player:
+        return {"active": False}
+    item = player.get("item") or {}
+    device = player.get("device") or {}
+    album = item.get("album") or item.get("show") or {}
+    sub = artists(item.get("artists")) + (" · " + clip(album.get("name"), 120) if album.get("name") else "")
+    return {"active": True, "playing": bool(player.get("is_playing")), "progress": player.get("progress_ms") or 0,
+            "at": int(time.time() * 1000), "shuffle": bool(player.get("shuffle_state")),
+            "repeat": player.get("repeat_state") or "off", "context": (player.get("context") or {}).get("uri") or "",
+            "item": {"uri": item.get("uri") or "", "title": clip(item.get("name")), "sub": clip(sub),
+                     "image": image(album.get("images"), 64), "duration": item.get("duration_ms") or 0},
+            "device": {"id": device.get("id") or "", "name": clip(device.get("name"), 80), "type": device.get("type") or "",
+                       "volume": device.get("volume_percent")}}
+
+
+def local_name():
+    return read_dict(LOCAL_DEVICE).get("name") or ""
+
+
+def device_rows(devices):
+    names = (local_name().lower(), socket.gethostname().lower())
+    rows = []
+    for device in devices:
+        name = device.get("name") or ""
+        rows.append({"id": device.get("id") or "", "name": clip(name, 80), "type": device.get("type") or "",
+                     "active": bool(device.get("is_active")),
+                     "local": name.lower() in names and device.get("type") == "Computer",
+                     "restricted": bool(device.get("is_restricted"))})
+    return rows
+
+
+def get_devices():
+    return device_rows((api("GET", "/me/player/devices") or {}).get("devices") or [])
+
+
+def cmd_devices():
+    return {"devices": get_devices()}
+
+
+def app_running():
+    try:
+        return subprocess.run(["pgrep", "-x", "spotify"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def hyprctl_dispatch(command, timeout):
+    return subprocess.run(["hyprctl", "dispatch", command], capture_output=True, text=True, timeout=timeout)
+
+
+def hide_app_window():
+    try:
+        listing = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3)
+        clients = json.loads(listing.stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return
+    for window in clients:
+        workspace = str((window.get("workspace") or {}).get("name", ""))
+        if (window.get("class") or "").lower() == "spotify" and not workspace.startswith("special:"):
+            subprocess.run(["hyprctl", "dispatch", 'hl.dsp.window.move({ window = "address:%s", workspace = "special:spotify", follow = false })'
+                            % window.get("address")], capture_output=True, timeout=3)
+
+
+def app_signed_in():
+    try:
+        with open(HOME + "/.config/spotify/prefs", encoding="utf-8", errors="replace") as prefs:
+            return "autologin." in prefs.read()
+    except OSError:
+        return False
+
+
+def start_app(hidden=True):
+    if app_running():
+        return
+    if hidden and app_signed_in():
+        started = hyprctl_dispatch('hl.dsp.exec_cmd(%s, { workspace = "special:spotify silent" })' % json.dumps(launcher()), 5)
+        if started.returncode == 0:
+            return
+    subprocess.Popen([launcher()], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def cmd_app(args):
+    if args and args[0] == "show":
+        if not app_running():
+            start_app(hidden=False)
+        else:
+            subprocess.run(["hyprctl", "dispatch", 'hl.dsp.workspace.toggle_special("spotify")'], capture_output=True, timeout=5)
+        return {"ok": True}
+    start_app()
+    if app_signed_in():
+        for _ in range(12):
+            time.sleep(1)
+            hide_app_window()
+    return {"ok": True, "signed_in": app_signed_in()}
+
+
+def sign_in_to_app():
+    start_app(hidden=False)
+    return PanelError("Sign in to the Spotify app once; it's opening now", "app_signin")
+
+
+def first_local(devices):
+    return next((device for device in devices if device["local"]), None)
+
+
+def remember_local(device):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(LOCAL_DEVICE, "w") as handle:
+        json.dump({"name": device["name"]}, handle)
+    device["local"] = True
+    return device
+
+
+def wait_for_local_device(before):
+    start_app()
+    deadline = time.time() + DEVICE_WAIT
+    while time.time() < deadline:
+        time.sleep(1.2)
+        hide_app_window()
+        try:
+            devices = get_devices()
+        except PanelError:
+            continue
+        local = first_local(devices)
+        if local:
+            return local
+        new = [device for device in devices if device["id"] not in before and device["type"] == "Computer"]
+        if new:
+            return remember_local(new[0])
+    raise PanelError("The Spotify app didn't show up. Is it signed in?", "no_device")
+
+
+def local_device(wait):
+    devices = get_devices()
+    local = first_local(devices)
+    if local or not wait:
+        return local
+    if not app_signed_in():
+        raise sign_in_to_app()
+    return wait_for_local_device({device["id"] for device in devices})
+
+
+def pick_device():
+    devices = get_devices()
+    if any(device["active"] for device in devices):
+        return None
+    start_on = read_config().get("start_on", "this-pc")
+    if start_on == "ask":
+        raise PanelError("Pick where to play", "choose_device", devices=devices)
+    if start_on == "last" and devices:
+        return devices[0]["id"]
+    here = local_device(wait=False)
+    if here:
+        return here["id"]
+    if app_signed_in():
+        return local_device(wait=True)["id"]
+    usable = sorted((device for device in devices if not device["restricted"]), key=lambda device: device["type"] != "Computer")
+    if usable:
+        return usable[0]["id"]
+    raise sign_in_to_app()
+
+
+def option_pairs(args):
+    for index in range(0, len(args), 2):
+        yield args[index], args[index + 1] if index + 1 < len(args) else ""
+
+
+def play_request(args):
+    body, device = {}, None
+    for flag, value in option_pairs(args):
+        if flag == "--context":
+            body["context_uri"] = value
+        elif flag == "--uri":
+            body.setdefault("uris", []).append(value)
+        elif flag == "--offset":
+            body["offset"] = {"position": int(value)} if value.isdigit() else {"uri": value}
+        elif flag == "--device":
+            device = value
+    return body, device
+
+
+def aim_at(body, uri):
+    if uri in body["uris"]:
+        body["offset"] = {"position": body["uris"].index(uri)}
+        return True
+    body["uris"] = [uri] + body["uris"]
+    return False
+
+
+def play_liked_songs(body):
+    body.pop("context_uri")
+    body["uris"] = [row["uri"] for row in cmd_section("liked")["rows"] if row["uri"]]
+    offset = body.pop("offset", None) or {}
+    if "uri" in offset:
+        aim_at(body, offset["uri"])
+
+
+def check_links(body):
+    links = [body.get("context_uri")] + body.get("uris", []) + [(body.get("offset") or {}).get("uri")]
+    for link in links:
+        if link is not None and not LINK_RE.fullmatch(link or ""):
+            raise PanelError("Bad Spotify link", "usage")
+
+
+def cmd_play(args):
+    body, device = play_request(args)
+    context = body.get("context_uri", "")
+    if context.endswith(":collection") or context == "liked":
+        play_liked_songs(body)
+    offset = body.get("offset") or {}
+    if "uris" in body and "uri" in offset and not aim_at(body, offset["uri"]):
+        body["offset"] = {"position": 0}
+    if "uris" in body:
+        body["uris"] = body["uris"][:MAX_PLAY_URIS]
+    check_links(body)
+    if device is None:
+        device = pick_device()
+    api("PUT", "/me/player/play", {"device_id": device}, body or None)
+    return {"ok": True}
+
+
+def simple(method, path, params=None, body=None):
+    try:
+        api(method, path, params, body)
+    except PanelError as error:
+        if error.code == "no_device":
+            raise PanelError("Nothing is playing. Pick something first", "nothing_playing")
+        raise
+    return {"ok": True}
+
+
+def cmd_toggle():
+    now = cmd_now()
+    if now.get("active") and now.get("playing"):
+        return simple("PUT", "/me/player/pause")
+    if now.get("active"):
+        return simple("PUT", "/me/player/play")
+    device = pick_device()
+    if device is None:
+        return simple("PUT", "/me/player/play")
+    api("PUT", "/me/player", None, {"device_ids": [device], "play": True})
+    return {"ok": True}
+
+
+def cmd_skip(direction):
+    try:
+        return simple("POST", "/me/player/" + ("next" if direction == "next" else "previous"))
+    except PanelError as error:
+        if error.code == "refused" or "restriction" in error.message.lower():
+            raise PanelError("That's the last song here" if direction == "next" else "That's the first song here", "list_end")
+        raise
+
+
+def cmd_queue(args):
+    if not args or not TRACK_RE.fullmatch(args[0]):
+        raise PanelError("Queue a song", "usage")
+    return simple("POST", "/me/player/queue", {"uri": args[0]})
+
+
+DONE_PAGE = """<!doctype html><meta charset="utf-8"><title>Spotify panel</title>
+<body style="font:15px Inter,system-ui,sans-serif;background:#0E0E10;color:#EDEDEF;display:grid;place-items:center;height:90vh">
+<div style="text-align:center"><h1 style="font-size:20px;margin:0 0 8px">%s</h1>
+<p style="color:#8E8E96;margin:0">%s</p></div>"""
+SIGN_IN_TIMEOUT = 300
+
+
+class CallbackServer(http.server.HTTPServer):
+    def __init__(self, address, expected_state):
+        super().__init__(address, CallbackHandler)
+        self.expected_state = expected_state
+        self.result = {}
+
+
+class CallbackHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        parts = urllib.parse.urlparse(self.path)
+        if parts.path != "/callback":
+            self.send_response(404)
+            self.end_headers()
+            return
+        query = urllib.parse.parse_qs(parts.query)
+        if query.get("state", [""])[0] != self.server.expected_state:
+            self.reply(400, "That didn't come from this sign-in", "Start again from the panel.")
+            return
+        if "error" in query:
+            self.server.result["error"] = query["error"][0]
+            self.reply(200, "Not signed in", "Spotify said: %s. You can close this tab." % query["error"][0])
+        else:
+            self.server.result["code"] = query.get("code", [""])[0]
+            self.reply(200, "Signed in", "You can close this tab; the panel carries on.")
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    def reply(self, status, title, text):
+        page = (DONE_PAGE % (title, text)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+
+def pkce_pair():
+    verifier = secrets.token_urlsafe(64)[:96]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def wait_for_callback(client, challenge):
+    state = secrets.token_urlsafe(16)
+    try:
+        server = CallbackServer(("127.0.0.1", port()), state)
+    except OSError:
+        raise PanelError("Port %d is in use. Is another sign-in open?" % port(), "port_busy")
+    xdg_open(ACCOUNTS + "/authorize?" + urllib.parse.urlencode({
+        "client_id": client, "response_type": "code", "redirect_uri": redirect_uri(),
+        "code_challenge_method": "S256", "code_challenge": challenge, "scope": SCOPES, "state": state}))
+    timer = threading.Timer(SIGN_IN_TIMEOUT, server.shutdown)
+    timer.start()
+    server.serve_forever()
+    timer.cancel()
+    server.server_close()
+    if server.result.get("error"):
+        raise PanelError("Spotify said: %s" % server.result["error"], "denied")
+    if not server.result.get("code"):
+        raise PanelError("The sign-in timed out", "timeout")
+    return server.result["code"]
+
+
+def cmd_login():
+    client = client_id()
+    verifier, challenge = pkce_pair()
+    code = wait_for_callback(client, challenge)
+    save_grant(post_form(ACCOUNTS + "/api/token", {
+        "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri(),
+        "client_id": client, "code_verifier": verifier}))
+    me = api("GET", "/me") or {}
+    token = read_token()
+    token["name"] = clip(me.get("display_name") or me.get("id") or "", 80)
+    write_token(token)
+    return {"ok": True, "name": token["name"]}
+
+
+def cmd_status():
+    config = read_config()
+    token = read_token() or {}
+    return {"client_id": bool(config.get("client_id")), "signed_in": bool(token.get("refresh_token")),
+            "name": token.get("name") or "", "start_on": config.get("start_on") or "",
+            "redirect": redirect_uri(), "dashboard": DASHBOARD}
+
+
+def cmd_setup(args):
+    config = read_config()
+    for flag, value in option_pairs(args):
+        if flag == "--client-id":
+            value = value.strip()
+            if not CLIENT_ID_RE.fullmatch(value):
+                raise PanelError("A Client ID is 32 letters and digits", "bad_client_id")
+            if value != config.get("client_id"):
+                remove_quietly(TOKEN)
+            config["client_id"] = value.lower()
+        elif flag == "--start-on":
+            if value not in START_ON:
+                raise PanelError("start-on is this-pc, last or ask", "usage")
+            config["start_on"] = value
+    write_config(config)
+    return cmd_status()
+
+
+def cmd_logout():
+    remove_quietly(TOKEN)
+    remove_quietly(HOME_CACHE)
+    return {"ok": True}
+
+
+def argument(args, index, default):
+    return args[index] if len(args) > index else default
+
+
+COMMANDS = {
+    "status": lambda args: cmd_status(),
+    "setup": cmd_setup,
+    "login": lambda args: cmd_login(),
+    "logout": lambda args: cmd_logout(),
+    "home": lambda args: cmd_home(),
+    "section": lambda args: cmd_section(argument(args, 0, ""), argument(args, 1, 0)),
+    "search": lambda args: cmd_search(argument(args, 0, ""), argument(args, 1, "all"), argument(args, 2, 0)),
+    "open": lambda args: cmd_open(argument(args, 0, ""), argument(args, 1, "")),
+    "now": lambda args: cmd_now(),
+    "devices": lambda args: cmd_devices(),
+    "play": cmd_play,
+    "pause": lambda args: simple("PUT", "/me/player/pause"),
+    "resume": lambda args: simple("PUT", "/me/player/play"),
+    "toggle": lambda args: cmd_toggle(),
+    "next": lambda args: cmd_skip("next"),
+    "prev": lambda args: cmd_skip("prev"),
+    "seek": lambda args: simple("PUT", "/me/player/seek", {"position_ms": max(0, int(args[0]))}),
+    "shuffle": lambda args: simple("PUT", "/me/player/shuffle", {"state": "true" if args and args[0] == "on" else "false"}),
+    "repeat": lambda args: simple("PUT", "/me/player/repeat", {"state": args[0] if args and args[0] in REPEAT_STATES else "off"}),
+    "queue": cmd_queue,
+    "transfer": lambda args: simple("PUT", "/me/player", None, {"device_ids": [args[0]], "play": True} if args else None),
+    "app": cmd_app,
+}
+WITH_COVERS = ("home", "section", "search", "open", "now")
+
+
+def run(command, args):
+    try:
+        if command not in COMMANDS:
+            raise PanelError("Unknown command: %s" % command, "usage")
+        return COMMANDS[command](args)
+    except PanelError as error:
+        return dict({"error": error.code, "message": error.message}, **error.details)
+    except (ValueError, IndexError) as error:
+        return {"error": "usage", "message": str(error)}
+
+
+def cache_home(result):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    atomic_write(HOME_CACHE, json.dumps(result, ensure_ascii=False), suffix=".%d.tmp" % os.getpid())
+
+
+def main(argv):
+    if not argv or argv[0] in HELP:
+        print(USAGE)
+        return 0
+    command, args = argv[0], argv[1:]
+    result = run(command, args)
+    if "error" not in result:
+        if command in WITH_COVERS:
+            result = local_covers(result)
+        if command == "home":
+            cache_home(result)
+    out(result, ensure_ascii=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

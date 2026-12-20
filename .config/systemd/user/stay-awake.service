@@ -1,0 +1,8 @@
+[Unit]
+Description=Stay awake: no locking or sleep on idle
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/systemd-inhibit --what=idle "--who=Stay awake" "--why=Stay awake is on" /usr/bin/sleep infinity
+Slice=session.slice

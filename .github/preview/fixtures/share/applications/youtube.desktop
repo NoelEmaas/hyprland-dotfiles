@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=YouTube
+Comment=Web app
+Exec=chromium --app=https://youtube.com
+Icon=youtube
+Terminal=false

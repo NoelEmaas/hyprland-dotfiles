@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Signal
+GenericName=Messenger
+Comment=Private messaging from your desktop
+Exec=signal-desktop %U
+Icon=signal-desktop
+Terminal=false
+Keywords=chat;messenger;

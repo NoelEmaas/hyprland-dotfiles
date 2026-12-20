@@ -1,0 +1,22 @@
+[colors]
+background={{terminal.background:bare}}
+foreground={{terminal.foreground:bare}}
+selection-background={{terminal.selection:bare}}
+selection-foreground={{terminal.foreground:bare}}
+cursor={{terminal.background:bare}} {{terminal.cursor:bare}}
+regular0={{terminal.black:bare}}
+regular1={{terminal.red:bare}}
+regular2={{terminal.green:bare}}
+regular3={{terminal.yellow:bare}}
+regular4={{terminal.blue:bare}}
+regular5={{terminal.magenta:bare}}
+regular6={{terminal.cyan:bare}}
+regular7={{terminal.white:bare}}
+bright0={{terminal.brightBlack:bare}}
+bright1={{terminal.brightRed:bare}}
+bright2={{terminal.brightGreen:bare}}
+bright3={{terminal.brightYellow:bare}}
+bright4={{terminal.brightBlue:bare}}
+bright5={{terminal.brightMagenta:bare}}
+bright6={{terminal.brightCyan:bare}}
+bright7={{terminal.brightWhite:bare}}

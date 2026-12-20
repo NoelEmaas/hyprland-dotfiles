@@ -1,0 +1,295 @@
+
+fun rgb(red, green, blue) {
+  color.r = red;
+  color.g = green;
+  color.b = blue;
+  return color;
+}
+global.text_rgb = rgb(0.929, 0.929, 0.937);
+global.red_rgb = rgb(@RED_RGB@);
+global.font = "@FONT@";
+
+global.phase = "boot";
+global.failed = 0;
+global.bullets = 0;
+global.note = "";
+global.update_active = 0;
+global.update_progress = 0;
+global.spin = 0;
+global.caps = 0;
+global.layout_width = 0;
+global.layout_height = 0;
+
+global.mode = Plymouth.GetMode();
+global.leaving = (global.mode == "shutdown" || global.mode == "reboot");
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+fun sized(image) {
+  if (global.unit == 1) return image;
+  return image.Scale(Math.Int(image.GetWidth() * global.unit + 0.5), Math.Int(image.GetHeight() * global.unit + 0.5));
+}
+
+fun label(string, tint, alpha, points) {
+  return Image.Text(string, tint.r, tint.g, tint.b, alpha, global.font + " " + Math.Int(points * global.unit + 0.5));
+}
+
+fun place_centered(sprite, image, center_x, center_y, z) {
+  sprite.SetPosition(Math.Int(center_x - image.GetWidth() / 2), Math.Int(center_y - image.GetHeight() / 2), z);
+}
+
+background.source = Image("background.png");
+background.sprite = Sprite();
+background.sprite.SetZ(-100);
+
+avatar.source = Image("avatar.png");
+avatar.sprite = Sprite();
+
+name.sprite = Sprite();
+field.sprite = Sprite();
+placeholder.sprite = Sprite();
+go.sprite = Sprite();
+spinner.sprite = Sprite();
+hint.sprite = Sprite();
+message.sprite = Sprite();
+track.sprite = Sprite();
+fill.sprite = Sprite();
+dots = [];
+
+fun layout() {
+  global.layout_width = Window.GetWidth();
+  global.layout_height = Window.GetHeight();
+  screen_width = global.layout_width;
+  screen_height = global.layout_height;
+  global.unit = screen_width / 1280;
+  if (screen_height / 832 < global.unit) global.unit = screen_height / 832;
+
+  cover = Math.Max(screen_width / background.source.GetWidth(), screen_height / background.source.GetHeight());
+  cover_image = background.source.Scale(Math.Int(background.source.GetWidth() * cover + 0.5), Math.Int(background.source.GetHeight() * cover + 0.5));
+  background.sprite.SetImage(cover_image);
+  background.sprite.SetPosition(Math.Int((screen_width - cover_image.GetWidth()) / 2), Math.Int((screen_height - cover_image.GetHeight()) / 2), -100);
+
+  global.center_x = screen_width / 2;
+  global.avatar_y = screen_height * 0.712;
+  global.name_y = screen_height * 0.765;
+  global.field_y = screen_height * 0.821;
+  global.hint_y = screen_height * 0.857;
+  global.message_y = screen_height * 0.900;
+
+  if (avatar.source) {
+    avatar.image = sized(avatar.source);
+    avatar.sprite.SetImage(avatar.image);
+    place_centered(avatar.sprite, avatar.image, global.center_x, global.avatar_y, 10);
+  }
+  name.image = label("@NAME@", global.text_rgb, 1, 12);
+  name.sprite.SetImage(name.image);
+  place_centered(name.sprite, name.image, global.center_x, global.name_y, 10);
+
+  field.plain = sized(Image("field-plain.png"));
+  field.lit = sized(Image("field-lit.png"));
+  field.wrong = sized(Image("field-wrong.png"));
+  field.x = Math.Int(global.center_x - field.plain.GetWidth() / 2);
+  field.y = Math.Int(global.field_y - field.plain.GetHeight() / 2);
+  field.pad = Math.Int(2 * global.unit + 0.5);
+
+  go.plain = sized(Image("go-plain.png"));
+  go.lit = sized(Image("go-lit.png"));
+  go.x = field.x + field.plain.GetWidth() - field.pad - Math.Int(4 * global.unit) - go.plain.GetWidth();
+  go.y = Math.Int(global.field_y - go.plain.GetHeight() / 2);
+
+  spinner.source = sized(Image("spinner.png"));
+  track.image = sized(Image("progress-track.png"));
+  fill.source = sized(Image("progress-fill.png"));
+
+  global.dot = label("●", global.text_rgb, 1, 5.5);
+  global.dot_pitch = 8.7 * global.unit;
+  global.dot_x = field.x + field.pad + 13 * global.unit;
+  global.dot_max = Math.Int((go.x - 6 * global.unit - global.dot_x) / global.dot_pitch);
+  for (index = 0; dots[index]; index++) place_dot(index);
+
+  global.placeholder_text = "";
+  global.hint_text = "";
+  global.note_shown = "";
+  redraw();
+}
+
+fun place_dot(index) {
+  dots[index].SetPosition(Math.Int(global.dot_x + index * global.dot_pitch), Math.Int(global.field_y - global.dot.GetHeight() / 2), 30);
+}
+
+fun set_placeholder(string, tint, alpha) {
+  key = string + tint.r + alpha;
+  if (key == global.placeholder_text) return;
+  global.placeholder_text = key;
+  if (string == "") {
+    placeholder.sprite.SetOpacity(0);
+    return;
+  }
+  placeholder.image = label(string, tint, alpha, 9.5);
+  placeholder.sprite.SetImage(placeholder.image);
+  placeholder.sprite.SetPosition(field.x + field.pad + Math.Int(12 * global.unit), Math.Int(global.field_y - placeholder.image.GetHeight() / 2), 30);
+  placeholder.sprite.SetOpacity(1);
+}
+
+fun set_hint(string, tint, alpha) {
+  key = string + tint.r + alpha;
+  if (key == global.hint_text) return;
+  global.hint_text = key;
+  hint.image = label(string, tint, alpha, 8);
+  hint.sprite.SetImage(hint.image);
+  place_centered(hint.sprite, hint.image, global.center_x, global.hint_y, 10);
+  hint.sprite.SetOpacity(1);
+}
+
+fun redraw() {
+  showing_field = (global.phase != "boot" && !global.leaving && !global.update_active);
+
+  if (!showing_field) {
+    field.sprite.SetOpacity(0);
+    go.sprite.SetOpacity(0);
+    set_placeholder("", global.text_rgb, 1);
+  } else {
+    if (global.phase == "checking" || (global.bullets > 0 && !global.failed)) field.sprite.SetImage(field.lit);
+    else if (global.failed) field.sprite.SetImage(field.wrong);
+    else field.sprite.SetImage(field.plain);
+    field.sprite.SetPosition(field.x, field.y, 20);
+    field.sprite.SetOpacity(1);
+
+    if (global.phase == "checking") set_placeholder("Unlocking…", global.text_rgb, 1);
+    else if (global.bullets > 0) set_placeholder("", global.text_rgb, 1);
+    else if (global.failed) set_placeholder("Wrong password", global.red_rgb, 1);
+    else set_placeholder("Enter password", global.text_rgb, 0.45);
+
+    if (global.phase == "checking") go.sprite.SetOpacity(0);
+    else {
+      if (global.bullets > 0) go.sprite.SetImage(go.lit);
+      else go.sprite.SetImage(go.plain);
+      go.sprite.SetPosition(go.x, go.y, 30);
+      go.sprite.SetOpacity(1);
+    }
+  }
+
+  shown = 0;
+  if (showing_field && global.phase == "password") shown = global.bullets;
+  if (shown > global.dot_max) shown = global.dot_max;
+  for (index = 0; index < shown; index++) {
+    if (!dots[index]) {
+      dots[index] = Sprite(global.dot);
+      place_dot(index);
+    }
+    dots[index].SetOpacity(1);
+  }
+  for (index = shown; dots[index]; index++) dots[index].SetOpacity(0);
+
+  spinning = (showing_field && global.phase == "checking") || global.leaving;
+  if (spinning) spinner.sprite.SetOpacity(1);
+  else spinner.sprite.SetOpacity(0);
+
+  if (global.leaving) {
+    if (global.mode == "reboot") set_hint("Restarting…", global.text_rgb, 0.55);
+    else set_hint("Shutting down…", global.text_rgb, 0.55);
+  } else if (global.update_active) {
+    set_hint("Setting up…", global.text_rgb, 0.55);
+  } else if (global.phase == "password" && global.caps) {
+    set_hint("Caps Lock is on", global.text_rgb, 0.75);
+  } else if (global.phase == "password") {
+    set_hint("Press Enter to unlock", global.text_rgb, 0.55);
+  } else {
+    hint.sprite.SetOpacity(0);
+    global.hint_text = "";
+  }
+
+  if (global.update_active) {
+    track.sprite.SetImage(track.image);
+    place_centered(track.sprite, track.image, global.center_x, global.field_y, 20);
+    track.sprite.SetOpacity(1);
+    width = Math.Int(fill.source.GetWidth() * global.update_progress);
+    if (width < 1) width = 1;
+    fill.sprite.SetImage(fill.source.Scale(width, fill.source.GetHeight()));
+    fill.sprite.SetPosition(track.sprite.GetX(), track.sprite.GetY(), 21);
+    fill.sprite.SetOpacity(1);
+  } else {
+    track.sprite.SetOpacity(0);
+    fill.sprite.SetOpacity(0);
+  }
+
+  if (global.note != global.note_shown) {
+    global.note_shown = global.note;
+    if (global.note == "") message.sprite.SetOpacity(0);
+    else {
+      message.image = label(global.note, global.text_rgb, 0.75, 8);
+      message.sprite.SetImage(message.image);
+      place_centered(message.sprite, message.image, global.center_x, global.message_y, 10);
+      message.sprite.SetOpacity(1);
+    }
+  }
+}
+
+fun place_spinner() {
+  image = spinner.source.Rotate(global.spin);
+  spinner.sprite.SetImage(image);
+  if (global.leaving) {
+    place_centered(spinner.sprite, image, global.center_x, global.field_y, 30);
+  } else {
+    place_centered(spinner.sprite, image, field.x + field.plain.GetWidth() - field.pad - 15 * global.unit, global.field_y, 30);
+  }
+}
+
+fun refresh_callback() {
+  if (Window.GetWidth() != global.layout_width || Window.GetHeight() != global.layout_height) layout();
+  if (spinner.sprite.GetOpacity() > 0) {
+    global.spin += 0.12;
+    place_spinner();
+  }
+  now_caps = Plymouth.GetCapslockState();
+  if (now_caps != global.caps) {
+    global.caps = now_caps;
+    redraw();
+  }
+}
+
+fun display_password_callback(prompt, bullets) {
+  if (global.phase == "checking") global.failed = 1;
+  global.phase = "password";
+  if (bullets > 0) global.failed = 0;
+  global.bullets = bullets;
+  redraw();
+}
+
+fun display_normal_callback() {
+  if (global.phase == "password") global.phase = "checking";
+  global.bullets = 0;
+  redraw();
+}
+
+fun display_message_callback(text) {
+  global.note = text;
+  redraw();
+}
+
+fun hide_message_callback(text) {
+  global.note = "";
+  redraw();
+}
+
+fun system_update_callback(progress) {
+  global.update_active = 1;
+  global.update_progress = progress / 100;
+  redraw();
+}
+
+fun quit_callback() {
+  global.phase = "boot";
+  redraw();
+}
+
+Plymouth.SetRefreshFunction(refresh_callback);
+Plymouth.SetDisplayPasswordFunction(display_password_callback);
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+Plymouth.SetDisplayMessageFunction(display_message_callback);
+Plymouth.SetHideMessageFunction(hide_message_callback);
+Plymouth.SetSystemUpdateFunction(system_update_callback);
+Plymouth.SetQuitFunction(quit_callback);
+
+layout();

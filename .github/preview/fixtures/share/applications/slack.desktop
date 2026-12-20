@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Slack
+GenericName=Team chat
+Comment=Slack Desktop
+Exec=slack -s %U
+Icon=slack
+Terminal=false
+Keywords=chat;

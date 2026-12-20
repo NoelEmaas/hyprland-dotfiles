@@ -1,0 +1,12 @@
+#!/bin/bash
+# Usage: session (the desktop session greetd starts after the login screen or autologin)
+set -euo pipefail
+
+export XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=Hyprland
+
+if command -v uwsm >/dev/null; then
+  exec systemd-cat --identifier=desktop-session uwsm start -e -D Hyprland hyprland.desktop
+elif command -v start-hyprland >/dev/null; then
+  exec systemd-cat --identifier=desktop-session start-hyprland
+fi
+exec systemd-cat --identifier=desktop-session Hyprland

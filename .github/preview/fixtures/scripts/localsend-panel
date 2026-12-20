@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# usage: localsend-panel serve|refresh|scan|...  (preview fake: writes an invented peer state, no network)
+import json, os, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+RUN_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "localsend-panel")
+DOWNLOADS = os.path.join(HOME, "Downloads")
+SHOTS = os.path.join(HOME, "Pictures", "Screenshots")
+NOW = time.time()
+
+
+def picture(path, *art):
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.png" % (path, os.getpid())
+        subprocess.run(["magick", "-size", "320x240"] + list(art) + [tmp], check=True)
+        os.replace(tmp, path)
+    return path
+
+
+def blank(path):
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("preview\n")
+    return path
+
+
+def recent():
+    files = [
+        ("harbour-at-dusk.jpg", "image/jpeg", 4.2e6, 6, lambda p: picture(p, "gradient:#F7B267-#4F5D75", "-fill", "#2D3142",
+                                                                            "-draw", "polygon 0,240 0,170 90,150 170,175 320,140 320,240")),
+        ("flight-itinerary.pdf", "application/pdf", 312e3, 55, blank),
+        ("site-survey.zip", "application/zip", 86.4e6, 180, blank),
+        ("voice-memo-0412.m4a", "audio/mp4", 2.9e6, 60 * 26, blank),
+        ("kitchen-plan.png", "image/png", 1.1e6, 60 * 30, lambda p: picture(p, "xc:#F4F1EA", "-fill", "none", "-stroke", "#3D5A80",
+                                                                         "-strokewidth", "4", "-draw", "rectangle 40,40 280,200",
+                                                                         "-draw", "line 160,40 160,200", "-draw", "line 40,120 160,120")),
+    ]
+    out = []
+    for name, kind, size, minutes, make in files:
+        path = make(os.path.join(DOWNLOADS, name))
+        out.append({"name": name, "path": path, "size": int(size), "time": NOW - minutes * 60, "type": kind})
+    return out
+
+
+def screenshot():
+    path = picture(os.path.join(SHOTS, "screenshot-2026-12-19_11-42-08.png"), "gradient:#1E2230-#0E0F14",
+                   "-fill", "#2A3042", "-draw", "roundrectangle 20,20 300,40 6,6",
+                   "-fill", "#3B4CCA", "-draw", "roundrectangle 60,70 260,210 10,10",
+                   "-fill", "#E8E8F0", "-draw", "roundrectangle 80,90 200,104 4,4")
+    return {"name": os.path.basename(path), "path": path, "time": NOW - 14 * 60, "size": 1843211}
+
+
+def device(fp, alias, ip, kind, model, seen, trusted=False):
+    online = seen < 15
+    return {"fingerprint": fp, "alias": alias, "ip": ip, "port": 53317, "protocol": "https", "deviceModel": model,
+            "deviceType": kind, "seen": NOW - seen, "alive": online, "misses": 0, "online": online, "trusted": trusted}
+
+
+def received():
+    return [
+        {"kind": "file", "name": "boarding-pass.pdf", "path": os.path.join(DOWNLOADS, "boarding-pass.pdf"), "size": 184220,
+         "from": "Alex’s Phone", "time": NOW - 40 * 60, "type": "application/pdf"},
+        {"kind": "text", "name": "Message", "text": "Gate B14, boarding at 18:40", "from": "Alex’s Phone", "size": 27,
+         "time": NOW - 42 * 60},
+        {"kind": "file", "name": "whiteboard.jpg", "path": os.path.join(DOWNLOADS, "whiteboard.jpg"), "size": 2310442,
+         "from": "Studio Mac mini", "time": NOW - 26 * 3600, "type": "image/jpeg"},
+    ]
+
+
+def state():
+    phone = "8F2C61D04A7E93B5C1D26E7F80A9B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4"
+    studio = "1A2B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F708192A3B4C5D6E7F80"
+    laptop = "C0FFEE00112233445566778899AABBCCDDEEFF00112233445566778899AABBCC"
+    return {
+        "alias": "nimbus", "port": 53317, "ips": ["192.168.1.24"], "destination": DOWNLOADS, "receiving": True,
+        "last": phone,
+        "devices": [device(phone, "Alex’s Phone", "192.168.1.31", "mobile", "Android", 2, trusted=True),
+                    device(studio, "Studio Mac mini", "192.168.1.40", "desktop", "macOS", 5),
+                    device(laptop, "Sam’s Laptop", "192.168.1.57", "laptop", "Windows", 3 * 3600)],
+        "incoming": None,
+        "outgoing": {"id": "5be1c0de", "to": "Alex’s Phone", "toFingerprint": phone,
+                     "files": ["harbour-at-dusk.jpg", "site-survey.zip", "flight-itinerary.pdf"], "count": 3,
+                     "total": 90912000, "bytes": 61400000, "current": "site-survey.zip", "state": "sending", "error": "",
+                     "started": NOW - 9, "text": ""},
+        "received": received(), "recent": recent(), "screenshot": screenshot(),
+        "trusted": [{"fingerprint": phone, "alias": "Alex’s Phone"}], "updated": NOW,
+    }
+
+
+def write():
+    os.makedirs(RUN_DIR, exist_ok=True)
+    path = os.path.join(RUN_DIR, "state.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(state(), f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def main(argv):
+    command = argv[0] if argv else ""
+    if command in ("serve", "refresh", "scan"):
+        write()
+    elif command == "status":
+        print(json.dumps(state(), indent=1))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

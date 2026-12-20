@@ -1,0 +1,43 @@
+#!/bin/bash
+# usage: cliphist [-preview-width N] <list|decode|delete>  demo history; never touches a real database
+set -euo pipefail
+
+entries() {
+  printf '%s\t%s\n' \
+    9 "https://wiki.hypr.land/Configuring/Variables/" \
+    8 "[[ binary data 286 KiB png 1920x1080 ]]" \
+    7 "git rebase -i HEAD~3" \
+    6 "#5B8DEF" \
+    5 "Meet at the north entrance at 6:30, I'll bring the tickets." \
+    4 "alex.rivera@example.com" \
+    3 "file:///home/alex/Pictures/Wallpapers/dune.jpg" \
+    2 "sudo pacman -Syu" \
+    1 "Ideas for the weekend: finish the shelf, call the bike shop about the brake pads, and try the new ramen place on the corner."
+}
+
+screenshot() {
+  magick -size 1920x1080 gradient:'#1C2A4D-#5B8DEF' \
+    -fill '#0E0E10' -draw 'roundrectangle 160,140 1760,960 28,28' \
+    -fill '#1C1C20' -draw 'roundrectangle 160,140 1760,220 28,28' -draw 'rectangle 160,190 1760,220' \
+    -fill '#E5737A' -draw 'circle 210,180 222,180' -fill '#E6C384' -draw 'circle 250,180 262,180' -fill '#7FC8A0' -draw 'circle 290,180 302,180' \
+    -fill '#26262B' -draw 'roundrectangle 220,280 760,900 18,18' \
+    -fill '#5B8DEF' -draw 'roundrectangle 820,280 1700,520 18,18' \
+    -fill '#26262B' -draw 'roundrectangle 820,570 1700,610 10,10' -draw 'roundrectangle 820,650 1500,690 10,10' -draw 'roundrectangle 820,730 1600,770 10,10' \
+    png:-
+}
+
+command="${1:-}"
+[[ $command == -preview-width ]] && command="${3:-}"
+
+case "$command" in
+  list) entries ;;
+  decode)
+    IFS=$'\t' read -r id _
+    if [[ $id == 8 ]]; then
+      screenshot
+    else
+      entries | awk -F '\t' -v id="$id" '$1 == id { sub(/^[^\t]*\t/, ""); printf "%s", $0 }'
+    fi
+    ;;
+  delete) cat >/dev/null ;;
+esac

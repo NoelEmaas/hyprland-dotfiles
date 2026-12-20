@@ -1,0 +1,13 @@
+[Unit]
+Description=Let the desktop handle the power key (it opens the session panel)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/systemd-inhibit --what=handle-power-key --mode=block "--who=Hyprland desktop" "--why=The power key opens the session panel" /usr/bin/sleep infinity
+Slice=session.slice
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,1305 @@
+#!/usr/bin/env python3
+
+import dataclasses
+import datetime
+import hashlib
+import http.client
+import http.server
+import json
+import mimetypes
+import os
+import select
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+from panel import HOME, PanelError, atomic_write, read_json, settings, xdg, xdg_open
+
+PORT = 53317
+GROUP = "224.0.0.167"
+API = "/api/localsend/v2"
+VERSION = "2.1"
+
+CONFIG_DIR = os.path.join(xdg("XDG_CONFIG_HOME", ".config"), "localsend-panel")
+STATE_HOME = os.path.join(xdg("XDG_STATE_HOME", os.path.join(".local", "state")), "localsend-panel")
+RUN_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "localsend-panel")
+STATE_FILE = os.path.join(RUN_DIR, "state.json")
+SOCK = os.path.join(RUN_DIR, "ctl.sock")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+HISTORY_FILE = os.path.join(STATE_HOME, "history.json")
+CERT = os.path.join(CONFIG_DIR, "cert.pem")
+KEY = os.path.join(CONFIG_DIR, "key.pem")
+STORED = ("receiving", "trusted", "last")
+USAGE = """usage: localsend-panel COMMAND
+
+  serve                    run the LocalSend peer (the systemd user service)
+  status                   print the state as JSON
+  scan                     look for devices now
+  send [--to DEV] PATH...  send files or folders
+  text [--to DEV] TEXT     send a text message ("-" reads stdin)
+  clipboard [--to DEV]     send the clipboard (image, files or text)
+  screenshot [--to DEV]    send the newest screenshot
+  pick [--to DEV]          choose files in the file picker, then send
+  answer ID accept|always|decline
+  cancel                   stop the current send
+  receive on|off           accept incoming transfers or decline them
+  forget                   stop trusting every device
+
+DEV is a device alias, IP or fingerprint; without --to the last device used
+(else the first one online) is picked. Settings come from the "localsend"
+object in ~/.config/quickshell/settings.json: alias, destination, downloads,
+screenshots."""
+
+ONLINE_FOR = 15
+PROBE_EVERY = 4
+SCAN_EVERY = 5
+ASK_TIMEOUT = 120
+STALL_LIMIT = 20
+HISTORY_MAX = 60
+RECENT_FILES = 5
+CHUNK = 256 * 1024
+WRITE_PAUSE = 0.15
+WATCH_EVERY = 2
+CLIENT_COMMANDS = ("scan", "cancel", "forget", "clipboard", "screenshot", "pick", "refresh", "dismiss")
+HELP = ("-h", "--help", "help")
+ANSWERS = ("accept", "always", "decline")
+ACCEPTED = ("accept", "always")
+CLIPBOARD_IMAGES = ("image/png", "image/jpeg", "image/webp")
+SCREENSHOT_TYPES = (".png", ".jpg", ".jpeg", ".webp")
+SENDING = ("waiting", "sending")
+RECEIVING = ("asking", "receiving")
+
+
+def log(*parts):
+    print(*parts, file=sys.stderr, flush=True)
+
+
+def now():
+    return time.time()
+
+
+def human(size):
+    size = float(size or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return ("%d %s" % (size, unit)) if unit == "B" else ("%.1f %s" % (size, unit))
+        size /= 1024
+
+
+def write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    atomic_write(path, json.dumps(value, indent=1))
+
+
+def run_detached(command):
+    subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def output_of(command, text=True):
+    return subprocess.run(command, capture_output=True, text=text).stdout
+
+
+def load_prefs():
+    prefs = settings("localsend")
+
+    def text(key, fallback):
+        value = prefs.get(key)
+        return value.strip() if isinstance(value, str) and value.strip() else fallback
+
+    def folder(key, fallback):
+        return os.path.expanduser(text(key, fallback))
+
+    shots = prefs.get("screenshots")
+    shots = [shots] if isinstance(shots, str) else shots if isinstance(shots, list) else []
+    pictures = os.path.join(HOME, "Pictures")
+    return {
+        "alias": text("alias", socket.gethostname().split(".")[0])[:60],
+        "destination": folder("destination", os.path.join(HOME, "Downloads")),
+        "downloads": folder("downloads", os.path.join(HOME, "Downloads")),
+        "screenshots": [os.path.expanduser(shot) for shot in shots if isinstance(shot, str) and shot.strip()]
+        + [os.path.join(pictures, "Screenshots"), pictures],
+    }
+
+
+def choose_files(title):
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    loop = GLib.MainLoop()
+    uris = []
+
+    def on_response(connection, sender, path, interface, signal, params):
+        code, results = params.unpack()
+        if code == 0:
+            uris.extend(results.get("uris", []))
+        loop.quit()
+
+    def subscribe(path):
+        bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response",
+                             path, None, Gio.DBusSignalFlags.NONE, on_response)
+
+    token = "localsend%d" % os.getpid()
+    predicted = "/org/freedesktop/portal/desktop/request/%s/%s" % (bus.get_unique_name()[1:].replace(".", "_"), token)
+    subscribe(predicted)
+    options = {"handle_token": GLib.Variant("s", token), "multiple": GLib.Variant("b", True)}
+    handle = bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                           "org.freedesktop.portal.FileChooser", "OpenFile",
+                           GLib.Variant("(ssa{sv})", ("", title, options)), None, Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+    if handle != predicted:
+        subscribe(handle)
+    GLib.timeout_add_seconds(600, loop.quit)
+    loop.run()
+    return [GLib.filename_from_uri(uri)[0] for uri in uris]
+
+
+def ensure_cert():
+    if not (os.path.exists(CERT) and os.path.exists(KEY)):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", KEY, "-out", CERT,
+                        "-days", "3650", "-subj", "/CN=LocalSend User"], check=True, capture_output=True)
+        os.chmod(KEY, 0o600)
+    with open(CERT) as handle:
+        pem = handle.read()
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
+
+
+def local_ips():
+    ips = []
+    try:
+        listing = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True).stdout
+        for line in listing.splitlines():
+            ips.append(line.split()[3].split("/")[0])
+    except OSError:
+        pass
+    return ips
+
+
+def connect(device, timeout):
+    if device.get("protocol", "https") == "https":
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.load_cert_chain(CERT, KEY)
+        return http.client.HTTPSConnection(device["ip"], device["port"], timeout=timeout, context=context)
+    return http.client.HTTPConnection(device["ip"], device["port"], timeout=timeout)
+
+
+def request(device, method, path, body=None, timeout=10):
+    connection = connect(device, timeout)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        connection.request(method, path, body=data, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        if response.status >= 300:
+            raise PanelError("HTTP %d" % response.status)
+        return json.loads(raw) if raw else {}
+    finally:
+        connection.close()
+
+
+def read_body(rfile, headers):
+    if "chunked" in (headers.get("Transfer-Encoding") or "").lower():
+        yield from read_chunked(rfile)
+        return
+    left = int(headers.get("Content-Length") or 0)
+    while left > 0:
+        chunk = rfile.read(min(left, CHUNK))
+        if not chunk:
+            return
+        left -= len(chunk)
+        yield chunk
+
+
+def read_chunked(rfile):
+    while True:
+        size = int(rfile.readline().split(b";")[0].strip() or b"0", 16)
+        if size == 0:
+            rfile.readline()
+            return
+        left = size
+        while left:
+            chunk = rfile.read(min(left, CHUNK))
+            if not chunk:
+                return
+            left -= len(chunk)
+            yield chunk
+        rfile.readline()
+
+
+def close_notification(notification_id):
+    if str(notification_id).isdigit():
+        subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                        "--object-path", "/org/freedesktop/Notifications",
+                        "--method", "org.freedesktop.Notifications.CloseNotification", str(notification_id)],
+                       capture_output=True)
+
+
+def newest_screenshot(folders):
+    best = None
+    for folder in folders:
+        if not folder or not os.path.isdir(folder):
+            continue
+        for entry in os.scandir(folder):
+            if entry.is_file() and entry.name.lower().endswith(SCREENSHOT_TYPES):
+                if not best or entry.stat().st_mtime > best[0]:
+                    best = (entry.stat().st_mtime, entry.path)
+        if best:
+            break
+    return best[1] if best else None
+
+
+def recent_downloads(folder):
+    found = []
+    try:
+        for entry in os.scandir(folder):
+            if entry.is_file() and not entry.name.startswith(".") and not entry.name.endswith(".part"):
+                stat = entry.stat()
+                found.append({"name": entry.name, "path": entry.path, "size": stat.st_size, "time": stat.st_mtime,
+                              "type": mimetypes.guess_type(entry.name)[0] or ""})
+    except OSError:
+        pass
+    found.sort(key=lambda entry: -entry["time"])
+    return found[:RECENT_FILES]
+
+
+def describe_file(path):
+    if not path:
+        return None
+    return {"name": os.path.basename(path), "path": path, "time": os.path.getmtime(path), "size": os.path.getsize(path)}
+
+
+def safe_name(name, destination):
+    parts = [part for part in name.replace("\\", "/").split("/") if part not in ("", ".", "..")]
+    path = os.path.join(destination, os.path.join(*parts) if parts else "file")
+    base, extension = os.path.splitext(path)
+    copy = 1
+    while os.path.exists(path):
+        path = "%s (%d)%s" % (base, copy, extension)
+        copy += 1
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def collect(paths):
+    files = []
+    for path in paths:
+        path = os.path.abspath(os.path.expanduser(path))
+        if os.path.isdir(path):
+            base = os.path.dirname(path.rstrip("/"))
+            for root, _, names in os.walk(path):
+                for name in sorted(names):
+                    full = os.path.join(root, name)
+                    files.append((full, os.path.relpath(full, base)))
+        elif os.path.isfile(path):
+            files.append((path, os.path.basename(path)))
+        else:
+            raise PanelError("not found: " + path)
+    if not files:
+        raise PanelError("nothing to send")
+    return files
+
+
+def is_image(path):
+    return (mimetypes.guess_type(path)[0] or "").startswith("image/")
+
+
+class PeerState:
+    def __init__(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        os.makedirs(STATE_HOME, exist_ok=True)
+        os.makedirs(RUN_DIR, exist_ok=True)
+        self.lock = threading.RLock()
+        self.prefs = load_prefs()
+        saved = read_json(SETTINGS_FILE, {})
+        self.settings = {key: saved[key] for key in STORED if isinstance(saved, dict) and key in saved}
+        self.settings.setdefault("receiving", True)
+        self.settings.setdefault("trusted", {})
+        self.settings.setdefault("last", "")
+        self.save_settings()
+        self.fingerprint = ensure_cert()
+        self.devices = {}
+        self.incoming = None
+        self.outgoing = None
+        self.history = read_json(HISTORY_FILE, [])
+        self.dirty = threading.Event()
+        self.recent = []
+        self.shot = None
+        self.ips = []
+
+    def info(self):
+        return {"alias": self.prefs["alias"], "version": VERSION, "deviceModel": "Linux", "deviceType": "desktop",
+                "fingerprint": self.fingerprint, "port": PORT, "protocol": "https", "download": False}
+
+    def save_settings(self):
+        write_json(SETTINGS_FILE, self.settings)
+
+    def change_settings(self, **changes):
+        with self.lock:
+            self.settings.update(changes)
+            self.save_settings()
+        self.touch()
+
+    def touch(self):
+        self.dirty.set()
+
+    def is_online(self, device, moment):
+        return device.get("alive", False) and moment - device.get("seen", 0) < ONLINE_FOR
+
+    def device_list(self, moment):
+        devices = []
+        for device in self.devices.values():
+            listed = dict(device)
+            listed["online"] = self.is_online(device, moment)
+            listed["trusted"] = device["fingerprint"] in self.settings["trusted"]
+            devices.append(listed)
+        devices.sort(key=lambda device: (not device["online"], device["fingerprint"] != self.settings["last"],
+                                         -device.get("seen", 0)))
+        return devices
+
+    def snapshot(self):
+        with self.lock:
+            moment = now()
+            return {
+                "alias": self.prefs["alias"], "port": PORT, "ips": self.ips,
+                "destination": self.prefs["destination"], "receiving": self.settings["receiving"],
+                "last": self.settings["last"], "devices": self.device_list(moment),
+                "incoming": self.incoming, "outgoing": self.outgoing,
+                "received": self.history[:HISTORY_MAX], "recent": self.recent, "screenshot": self.shot,
+                "trusted": [{"fingerprint": key, "alias": value} for key, value in self.settings["trusted"].items()],
+                "updated": moment,
+            }
+
+    def write_forever(self):
+        while True:
+            self.dirty.wait()
+            self.dirty.clear()
+            try:
+                write_json(STATE_FILE, self.snapshot())
+            except OSError as error:
+                log("state:", error)
+            time.sleep(WRITE_PAUSE)
+
+    def remember(self, entry):
+        entry["time"] = now()
+        with self.lock:
+            self.history.insert(0, entry)
+            del self.history[HISTORY_MAX:]
+            write_json(HISTORY_FILE, self.history)
+        self.touch()
+
+    def refresh_recent(self):
+        recent = recent_downloads(self.prefs["downloads"])
+        shot = newest_screenshot(self.prefs["screenshots"])
+        with self.lock:
+            self.recent = recent
+            self.shot = describe_file(shot)
+
+    def dismiss_finished(self):
+        with self.lock:
+            if self.outgoing and self.outgoing.get("state") not in SENDING:
+                self.outgoing = None
+            if self.incoming and self.incoming.get("state") not in RECEIVING:
+                self.incoming = None
+        self.touch()
+
+
+@dataclasses.dataclass
+class Notice:
+    summary: str
+    body: str = ""
+    actions: tuple = ()
+    icon: str = ""
+    sticky: bool = False
+    request_id: str = None
+
+    def command(self):
+        command = ["notify-send", "-a", "LocalSend", "-u", "normal"]
+        if self.icon:
+            command += ["-i", self.icon]
+        if self.sticky:
+            command += ["-t", "0"]
+        for key, label in self.actions:
+            command += ["-A", "%s=%s" % (key, label)]
+        if self.actions:
+            command.append("--wait")
+        if self.request_id:
+            command.append("--print-id")
+        return command + [self.summary, self.body]
+
+
+class Notifier:
+    def __init__(self):
+        self.asking = {}
+
+    def show(self, notice):
+        if os.environ.get("LOCALSEND_PANEL_QUIET"):
+            return ""
+        process = None
+        try:
+            process = subprocess.Popen(notice.command(), stdout=subprocess.PIPE, text=True)
+            if notice.request_id:
+                self.asking[notice.request_id] = (process.stdout.readline().strip(), process)
+            output, _ = process.communicate(timeout=ASK_TIMEOUT + 5 if notice.actions else 10)
+            return output.strip().splitlines()[-1] if output.strip() else ""
+        except (OSError, subprocess.TimeoutExpired):
+            if process:
+                process.kill()
+            if notice.request_id in self.asking:
+                close_notification(self.asking[notice.request_id][0])
+            return ""
+        finally:
+            if notice.request_id:
+                self.asking.pop(notice.request_id, None)
+
+    def show_later(self, notice):
+        threading.Thread(target=self.show, args=(notice,), daemon=True).start()
+
+    def dismiss(self, request_id):
+        notification_id, process = self.asking.get(request_id, ("", None))
+        close_notification(notification_id)
+        if process:
+            process.kill()
+
+    def ask(self, incoming, destination):
+        count = incoming["count"]
+        what = incoming["files"][0]["name"] if count == 1 else "%d files" % count
+        return self.show(Notice("%s wants to send %s" % (incoming["from"], what),
+                                "%s · to %s" % (human(incoming["total"]), destination.replace(HOME, "~")),
+                                actions=(("decline", "Decline"), ("accept", "Accept"), ("always", "Always accept")),
+                                icon="phone", sticky=True, request_id=incoming["id"]))
+
+    def received(self, incoming):
+        saved = incoming.get("saved") or []
+        if not saved:
+            return
+        count = len(saved)
+        images = [path for path in saved if is_image(path)]
+        if len(images) == count:
+            what = "%d photos" % count if count > 1 else "a photo"
+        else:
+            what = "%d files" % count if count > 1 else os.path.basename(saved[0])
+        choice = self.show(Notice("Received " + what, "From %s · %s" % (incoming["from"], human(incoming["total"])),
+                                  actions=(("folder", "Show in folder"), ("open", "Open")),
+                                  icon=images[0] if images else "folder-download"))
+        if choice == "open":
+            xdg_open(saved[0], quiet=False)
+        elif choice == "folder":
+            xdg_open(os.path.dirname(saved[0]), quiet=False)
+
+    def message(self, sender, text):
+        if self.show(Notice("Message from %s" % sender, text[:400], actions=(("copy", "Copy"),))) == "copy":
+            subprocess.run(["wl-copy", "--", text])
+
+    def sent(self, alias, files):
+        self.show(Notice("Sent to %s" % alias, files[0][1] if len(files) == 1 else "%d files" % len(files)))
+
+
+class Discovery:
+    def __init__(self, state):
+        self.state = state
+        self.on_lost = lambda device: None
+
+    def see(self, body, ip):
+        fingerprint = str(body.get("fingerprint") or "")
+        if not fingerprint or fingerprint == self.state.fingerprint:
+            return None
+        port = int(body.get("port") or PORT)
+        with self.state.lock:
+            devices = self.state.devices
+            for stale in [key for key, device in devices.items()
+                          if key != fingerprint and device.get("ip") == ip and device.get("port") == port]:
+                del devices[stale]
+            device = devices.get(fingerprint, {})
+            device.update({
+                "fingerprint": fingerprint, "alias": str(body.get("alias") or ip), "ip": ip,
+                "port": port, "protocol": str(body.get("protocol") or "https"),
+                "deviceModel": str(body.get("deviceModel") or ""), "deviceType": str(body.get("deviceType") or ""),
+                "seen": now(), "alive": True, "misses": 0,
+            })
+            devices[fingerprint] = device
+        self.state.touch()
+        return device
+
+    def pick_device(self, target):
+        with self.state.lock:
+            devices = list(self.state.devices.values())
+            if target:
+                return self.named_device(devices, target)
+            online = [device for device in devices if self.state.is_online(device, now())]
+            last = self.state.devices.get(self.state.settings["last"])
+            if last in online:
+                return last
+            return online[0] if online else None
+
+    def named_device(self, devices, target):
+        for device in devices:
+            if target in (device["fingerprint"], device["ip"], device["alias"]):
+                return device
+        host, _, port = target.partition(":")
+        if host and all(character.isdigit() or character == "." for character in host):
+            return {"fingerprint": "", "alias": host, "ip": host, "port": int(port or PORT), "protocol": "https"}
+        return None
+
+    def listen(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+        sock.bind(("", PORT))
+        for ip in self.state.ips or ["0.0.0.0"]:
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(GROUP) + socket.inet_aton(ip))
+            except OSError as error:
+                log("multicast join", ip, error)
+        while True:
+            try:
+                data, (ip, _) = sock.recvfrom(65536)
+                body = json.loads(data)
+            except (OSError, ValueError):
+                continue
+            device = self.see(body, ip)
+            if device and (body.get("announce") or body.get("announcement")):
+                threading.Thread(target=self.answer_announce, args=(device,), daemon=True).start()
+
+    def answer_announce(self, device):
+        try:
+            request(device, "POST", API + "/register", self.state.info(), timeout=4)
+        except Exception:
+            self.announce(False)
+
+    def announce(self, announce=True):
+        payload = json.dumps(dict(self.state.info(), announce=announce, announcement=announce)).encode()
+        for ip in self.state.ips or ["0.0.0.0"]:
+            try:
+                sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+                sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                sender.sendto(payload, (GROUP, PORT))
+                sender.close()
+            except OSError as error:
+                log("announce", ip, error)
+
+    def scan(self):
+        self.state.prefs = load_prefs()
+        self.state.ips = local_ips()
+        self.announce(True)
+        self.probe_all()
+        self.state.refresh_recent()
+        self.state.touch()
+
+    def probe_all(self):
+        for device in list(self.state.devices.values()):
+            threading.Thread(target=self.probe, args=(device,), daemon=True).start()
+
+    def probe(self, device):
+        try:
+            body = request(device, "GET", API + "/info?fingerprint=" + self.state.fingerprint, timeout=2.5)
+            if isinstance(body, dict):
+                body.setdefault("port", device["port"])
+                body.setdefault("protocol", device["protocol"])
+                self.see(body, device["ip"])
+                return
+        except Exception:
+            pass
+        self.lost(device)
+
+    def lost(self, device):
+        with self.state.lock:
+            current = self.state.devices.get(device.get("fingerprint"))
+            if not current:
+                return
+            current["misses"] = current.get("misses", 0) + 1
+            if current.get("alive"):
+                current["alive"] = False
+                self.state.touch()
+        self.on_lost(current)
+
+    def heartbeat(self):
+        tick = 0
+        while True:
+            try:
+                if tick % SCAN_EVERY == 0:
+                    self.scan()
+                else:
+                    self.probe_all()
+            except Exception as error:
+                log("scan", error)
+            tick += 1
+            time.sleep(PROBE_EVERY)
+
+
+class Question:
+    def __init__(self):
+        self.answered = threading.Event()
+        self.answer = None
+
+    def settle(self, answer):
+        self.answer = answer
+        self.answered.set()
+
+
+def text_previews(files):
+    texts = [entry for entry in files.values()
+             if str(entry.get("fileType", "")).startswith("text/") and entry.get("preview") is not None]
+    return texts if texts and len(texts) == len(files) else []
+
+
+def incoming_offer(request_id, sender, files):
+    return {"id": request_id, "from": sender["alias"], "fromFingerprint": sender["fingerprint"],
+            "files": [{"name": str(entry.get("fileName", "")), "size": int(entry.get("size") or 0),
+                       "type": str(entry.get("fileType", ""))} for entry in files.values()],
+            "count": len(files), "total": sum(int(entry.get("size") or 0) for entry in files.values()), "bytes": 0,
+            "state": "asking", "saved": [], "started": now()}
+
+
+class Receiver:
+    def __init__(self, state, discovery, notifier):
+        self.state = state
+        self.discovery = discovery
+        self.notifier = notifier
+        self.questions = {}
+        self.sessions = {}
+
+    def prepare(self, body, ip, gone=None):
+        info = body.get("info") or {}
+        files = body.get("files") or {}
+        sender = (self.discovery.see(dict(info, protocol=info.get("protocol", "https")), ip)
+                  or {"alias": info.get("alias", ip), "fingerprint": ""})
+        if not files:
+            return 400, {"message": "no files"}
+        if not self.state.settings["receiving"]:
+            return 403, {"message": "receiving is off"}
+        texts = text_previews(files)
+        if texts:
+            self.keep_messages(sender, texts)
+            return 204, None
+        opened = self.open_question(sender, files)
+        if not opened:
+            return 409, {"message": "busy"}
+        request_id, question, trusted = opened
+        answer = "accept" if trusted else self.wait_for_answer(request_id, question, sender, gone)
+        self.questions.pop(request_id, None)
+        return self.settle(answer, request_id, sender, files, ip)
+
+    def keep_messages(self, sender, texts):
+        for entry in texts:
+            text = str(entry["preview"])
+            self.state.remember({"kind": "text", "name": "Message", "text": text, "from": sender["alias"],
+                                 "size": len(text.encode())})
+            threading.Thread(target=self.notifier.message, args=(sender["alias"], text), daemon=True).start()
+
+    def open_question(self, sender, files):
+        with self.state.lock:
+            if self.state.incoming and self.state.incoming.get("state") in RECEIVING:
+                return None
+            request_id = uuid.uuid4().hex[:8]
+            self.state.incoming = incoming_offer(request_id, sender, files)
+            trusted = sender["fingerprint"] in self.state.settings["trusted"]
+            question = Question()
+            self.questions[request_id] = question
+        self.state.touch()
+        return request_id, question, trusted
+
+    def wait_for_answer(self, request_id, question, sender, gone):
+        threading.Thread(target=self.ask, args=(request_id,), daemon=True).start()
+        deadline = now() + ASK_TIMEOUT
+        while not question.answered.wait(1):
+            if gone and gone():
+                self.drop_question(request_id, "%s stopped waiting" % sender["alias"])
+            elif now() > deadline:
+                self.drop_question(request_id, "No answer in time")
+        return question.answer or "decline"
+
+    def settle(self, answer, request_id, sender, files, ip):
+        if answer == "gone":
+            return 403, {"message": "gone"}
+        if answer == "always" and sender["fingerprint"]:
+            with self.state.lock:
+                self.state.settings["trusted"][sender["fingerprint"]] = sender["alias"]
+                self.state.save_settings()
+        if answer not in ACCEPTED:
+            with self.state.lock:
+                self.state.incoming["state"] = "declined"
+                self.state.incoming["ended"] = now()
+            self.state.touch()
+            return 403, {"message": "declined"}
+        return 200, self.open_session(request_id, files, ip)
+
+    def open_session(self, request_id, files, ip):
+        session_id = uuid.uuid4().hex
+        tokens = {file_id: uuid.uuid4().hex for file_id in files}
+        with self.state.lock:
+            self.sessions[session_id] = {"rid": request_id, "files": files, "tokens": tokens,
+                                         "left": set(files), "ip": ip}
+            self.state.incoming["state"] = "receiving"
+            self.state.incoming["sessionId"] = session_id
+            self.state.incoming["active"] = now()
+        self.state.touch()
+        return {"sessionId": session_id, "files": tokens}
+
+    def ask(self, request_id):
+        incoming = self.state.incoming
+        if not incoming or incoming.get("id") != request_id:
+            return
+        choice = self.notifier.ask(incoming, self.state.prefs["destination"])
+        question = self.questions.get(request_id)
+        if question and question.answer is None and choice in ANSWERS:
+            question.settle(choice)
+
+    def answer(self, request_id, action):
+        with self.state.lock:
+            question = self.questions.get(request_id)
+            if not question:
+                raise PanelError("no request " + request_id + " waiting")
+            question.settle(action)
+        self.notifier.dismiss(request_id)
+
+    def drop_question(self, request_id, why):
+        with self.state.lock:
+            question = self.questions.get(request_id)
+            if not question or question.answer is not None:
+                return
+            question.answer = "gone"
+            incoming = self.state.incoming
+            if incoming and incoming.get("id") == request_id:
+                incoming.update(state="cancelled", error=why, ended=now())
+            question.answered.set()
+        self.notifier.dismiss(request_id)
+        self.state.touch()
+
+    def sender_lost(self, device):
+        with self.state.lock:
+            incoming = self.state.incoming
+            asking = incoming and incoming.get("state") == "asking" and incoming.get("fromFingerprint") == device["fingerprint"]
+        if asking and device["misses"] >= 2:
+            self.drop_question(incoming["id"], "%s went away before you answered" % device["alias"])
+
+    def fail_incoming(self, why, session_id=None):
+        with self.state.lock:
+            incoming = self.state.incoming
+            if not incoming or incoming.get("state") != "receiving":
+                return
+            incoming.update(state="failed", error=why, ended=now())
+            self.sessions.pop(session_id or incoming.get("sessionId", ""), None)
+        self.state.touch()
+        self.notifier.show_later(Notice("Receiving from %s stopped" % incoming["from"], why))
+
+    def watchdog(self):
+        while True:
+            time.sleep(WATCH_EVERY)
+            with self.state.lock:
+                incoming = self.state.incoming
+                stalled = (incoming and incoming.get("state") == "receiving"
+                           and now() - incoming.get("active", now()) > STALL_LIMIT)
+            if stalled:
+                self.fail_incoming("The connection to %s was lost" % incoming["from"])
+
+    def counted(self, chunks, expected):
+        received = 0
+        for chunk in chunks:
+            yield chunk
+            received += len(chunk)
+            with self.state.lock:
+                self.state.incoming["bytes"] += len(chunk)
+                self.state.incoming["active"] = now()
+            self.state.touch()
+        if expected and received < expected:
+            raise IOError("got %d of %d bytes" % (received, expected))
+
+    def upload(self, query, rfile, headers):
+        session = self.sessions.get(query.get("sessionId", ""))
+        file_id = query.get("fileId", "")
+        if not session or file_id not in session["files"] or session["tokens"].get(file_id) != query.get("token"):
+            return 403
+        meta = session["files"][file_id]
+        path = safe_name(str(meta.get("fileName") or "file"), os.path.expanduser(self.state.prefs["destination"]))
+        try:
+            atomic_write(path, self.counted(read_body(rfile, headers), int(meta.get("size") or 0)), suffix=".part")
+        except Exception as error:
+            log("upload", error)
+            self.fail_incoming("The connection to %s was lost" % self.state.incoming["from"], query.get("sessionId"))
+            return 500
+        self.saved(session, file_id, path, meta, query["sessionId"])
+        return 200
+
+    def saved(self, session, file_id, path, meta, session_id):
+        with self.state.lock:
+            incoming = self.state.incoming
+            session["left"].discard(file_id)
+            incoming["saved"].append(path)
+            self.state.remember({"kind": "file", "name": os.path.basename(path), "path": path, "size": os.path.getsize(path),
+                                 "type": str(meta.get("fileType", "")), "from": incoming["from"]})
+            done = not session["left"]
+            if done:
+                incoming["state"] = "done"
+                incoming["ended"] = now()
+                self.sessions.pop(session_id, None)
+        self.state.touch()
+        if done:
+            threading.Thread(target=self.notifier.received, args=(dict(incoming),), daemon=True).start()
+
+    def cancel(self, session_id):
+        with self.state.lock:
+            session = self.sessions.pop(session_id, None)
+            incoming = self.state.incoming
+            if session and incoming and incoming.get("sessionId") == session_id:
+                incoming["state"] = "cancelled"
+                incoming["error"] = "Cancelled on " + incoming["from"]
+                incoming["ended"] = now()
+        self.state.touch()
+
+
+PREPARE_REFUSALS = {
+    403: ("declined", "declined on %s"),
+    409: ("failed", "%s is busy with another transfer"),
+    401: ("failed", "%s asks for a PIN, which this panel can't give"),
+}
+
+
+def text_offer(text):
+    meta = {"t": {"id": "t", "fileName": "message.txt", "size": len(text.encode()), "fileType": "text/plain",
+                  "preview": text}}
+    return [], meta, ["Message"], 0
+
+
+def files_offer(paths):
+    files = collect(paths)
+    meta = {}
+    for index, (full, relative) in enumerate(files):
+        file_id = "f%d" % index
+        meta[file_id] = {"id": file_id, "fileName": relative, "size": os.path.getsize(full),
+                         "fileType": mimetypes.guess_type(full)[0] or "application/octet-stream"}
+    return files, meta, [relative for _, relative in files], sum(entry["size"] for entry in meta.values())
+
+
+class Sender:
+    def __init__(self, state, discovery, notifier):
+        self.state = state
+        self.discovery = discovery
+        self.notifier = notifier
+        self.cancelled = threading.Event()
+
+    def send(self, target, paths=None, text=None):
+        device = self.discovery.pick_device(target)
+        if not device:
+            raise PanelError("no device available: open LocalSend on it, on the same network")
+        with self.state.lock:
+            if self.state.outgoing and self.state.outgoing.get("state") in SENDING:
+                raise PanelError("a send is already running")
+            files, meta, names, total = text_offer(text) if text is not None else files_offer(paths)
+            self.cancelled.clear()
+            self.state.outgoing = {"id": uuid.uuid4().hex[:8], "to": device["alias"], "toFingerprint": device.get("fingerprint", ""),
+                                   "files": names, "count": len(names), "total": total, "bytes": 0, "current": "",
+                                   "state": "waiting", "error": "", "started": now(), "text": text or ""}
+            if device.get("fingerprint"):
+                self.state.settings["last"] = device["fingerprint"]
+                self.state.save_settings()
+        self.state.touch()
+        threading.Thread(target=self.deliver, args=(device, files, meta), daemon=True).start()
+        return self.state.outgoing["id"]
+
+    def cancel(self):
+        self.cancelled.set()
+        with self.state.lock:
+            if self.state.outgoing and self.state.outgoing.get("state") == "waiting":
+                self.state.outgoing["state"] = "cancelled"
+        self.state.touch()
+
+    def update(self, **fields):
+        with self.state.lock:
+            self.state.outgoing.update(fields)
+        self.state.touch()
+
+    def finish(self, state, error=""):
+        with self.state.lock:
+            if self.state.outgoing:
+                self.state.outgoing.update(state=state, error=error, ended=now())
+        self.state.touch()
+
+    def offer(self, device, meta):
+        connection = connect(device, 300)
+        body = json.dumps({"info": self.state.info(), "files": meta}).encode()
+        connection.request("POST", API + "/prepare-upload", body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        return response.status, raw
+
+    def deliver(self, device, files, meta):
+        try:
+            status, raw = self.offer(device, meta)
+        except Exception:
+            self.discovery.lost(device)
+            return self.finish("failed", "%s isn't answering. Is LocalSend open on it?" % device["alias"])
+        if self.cancelled.is_set():
+            return self.finish("cancelled")
+        if status == 204:
+            return self.finish("done")
+        if status in PREPARE_REFUSALS:
+            state, error = PREPARE_REFUSALS[status]
+            return self.finish(state, error % device["alias"])
+        if status != 200:
+            return self.finish("failed", "HTTP %d" % status)
+        reply = json.loads(raw)
+        self.update(state="sending")
+        try:
+            stopped = self.upload_all(device, files, meta, reply.get("sessionId", ""), reply.get("files", {}))
+        except Exception as error:
+            return self.finish("failed", str(error))
+        if stopped:
+            return self.finish(*stopped)
+        self.finish("done")
+        self.notifier.sent(device["alias"], files)
+
+    def upload_all(self, device, files, meta, session_id, tokens):
+        by_id = {"f%d" % index: entry for index, entry in enumerate(files)}
+        for file_id, token in tokens.items():
+            stopped = self.upload(device, session_id, file_id, token, by_id[file_id], meta[file_id]["fileType"])
+            if stopped:
+                return stopped
+        return None
+
+    def upload(self, device, session_id, file_id, token, entry, file_type):
+        full, relative = entry
+        self.update(current=relative)
+        size = os.path.getsize(full)
+        connection = connect(device, 60)
+        connection.putrequest("POST", "%s/upload?sessionId=%s&fileId=%s&token=%s" % (API, session_id, file_id, token))
+        connection.putheader("Content-Type", file_type)
+        connection.putheader("Content-Length", str(size))
+        connection.endheaders()
+        if not self.stream(connection, full):
+            connection.close()
+            self.cancel_remote(device, session_id)
+            return ("cancelled",)
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        if response.status >= 300:
+            return ("failed", "%s refused %s (HTTP %d)" % (device["alias"], relative, response.status))
+        return None
+
+    def stream(self, connection, path):
+        with open(path, "rb") as source:
+            while True:
+                if self.cancelled.is_set():
+                    return False
+                chunk = source.read(CHUNK)
+                if not chunk:
+                    return True
+                connection.send(chunk)
+                with self.state.lock:
+                    self.state.outgoing["bytes"] += len(chunk)
+                self.state.touch()
+
+    def cancel_remote(self, device, session_id):
+        try:
+            request(device, "POST", API + "/cancel?sessionId=" + session_id, timeout=3)
+        except Exception:
+            pass
+
+
+class ControlHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            message = json.loads(self.rfile.readline() or b"{}")
+            reply = dict(self.server.control.command(message), ok=True)
+        except Exception as error:
+            reply = {"ok": False, "error": str(error)}
+        self.wfile.write((json.dumps(reply) + "\n").encode())
+
+
+class ControlSocketServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path, control):
+        super().__init__(path, ControlHandler)
+        self.control = control
+
+
+class ControlServer:
+    def __init__(self, state, discovery, sender, receiver, notifier):
+        self.state = state
+        self.discovery = discovery
+        self.sender = sender
+        self.receiver = receiver
+        self.notifier = notifier
+        self.handlers = {"scan": self.scan, "refresh": self.scan, "send": self.send, "text": self.text,
+                         "clipboard": self.clipboard, "screenshot": self.screenshot, "pick": self.pick,
+                         "cancel": self.cancel, "answer": self.answer, "receive": self.receive, "forget": self.forget,
+                         "dismiss": self.dismiss}
+
+    def serve(self):
+        if os.path.exists(SOCK):
+            os.remove(SOCK)
+        server = ControlSocketServer(SOCK, self)
+        os.chmod(SOCK, 0o600)
+        server.serve_forever()
+
+    def command(self, message):
+        name = message.get("cmd")
+        handler = self.handlers.get(name) if isinstance(name, str) else None
+        if not handler:
+            raise PanelError("unknown command " + str(name))
+        return handler(message)
+
+    def sent(self, message, **what):
+        return {"id": self.sender.send(message.get("to"), **what)}
+
+    def scan(self, message):
+        self.discovery.scan()
+        return {}
+
+    def send(self, message):
+        return self.sent(message, paths=message.get("paths") or [])
+
+    def text(self, message):
+        text = str(message.get("text") or "")
+        if not text.strip():
+            raise PanelError("empty message")
+        return self.sent(message, text=text)
+
+    def clipboard(self, message):
+        types = output_of(["wl-paste", "--list-types"]).split()
+        image = next((kind for kind in types if kind in CLIPBOARD_IMAGES), None)
+        if image:
+            return self.sent(message, paths=[self.save_clipboard_image(image)])
+        uris = output_of(["wl-paste", "--type", "text/uri-list"]) if "text/uri-list" in types else ""
+        paths = [urllib.parse.unquote(uri[7:]) for uri in uris.split() if uri.startswith("file://")]
+        if paths:
+            return self.sent(message, paths=paths)
+        text = output_of(["wl-paste", "--no-newline"])
+        if not text:
+            raise PanelError("the clipboard is empty")
+        return self.sent(message, text=text)
+
+    def save_clipboard_image(self, image):
+        extension = image.split("/")[1].replace("jpeg", "jpg")
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+        path = os.path.join(RUN_DIR, "Clipboard %s.%s" % (stamp, extension))
+        with open(path, "wb") as handle:
+            handle.write(output_of(["wl-paste", "--type", image], text=False))
+        return path
+
+    def screenshot(self, message):
+        shot = newest_screenshot(self.state.prefs["screenshots"])
+        if not shot:
+            raise PanelError("no screenshots yet")
+        return self.sent(message, paths=[shot])
+
+    def pick(self, message):
+        threading.Thread(target=self.pick_and_send, args=(message.get("to"),), daemon=True).start()
+        return {}
+
+    def pick_and_send(self, target):
+        try:
+            paths = choose_files("Send with LocalSend")
+        except Exception as error:
+            log("file chooser", error)
+            paths = []
+        if paths:
+            try:
+                self.sender.send(target, paths=paths)
+            except Exception as error:
+                self.notifier.show(Notice("Couldn't send", str(error)))
+        run_detached(["qs", "ipc", "call", "panel", "open", "localsend"])
+
+    def cancel(self, message):
+        self.sender.cancel()
+        return {}
+
+    def answer(self, message):
+        self.receiver.answer(str(message.get("id")), str(message.get("action")))
+        return {}
+
+    def receive(self, message):
+        self.state.change_settings(receiving=bool(message.get("on")))
+        return {}
+
+    def forget(self, message):
+        self.state.change_settings(trusted={})
+        return {}
+
+    def dismiss(self, message):
+        self.state.dismiss_finished()
+        return {}
+
+
+class PeerRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = STALL_LIMIT
+
+    def gone(self):
+        connection = self.connection
+        try:
+            if not select.select([connection], [], [], 0)[0]:
+                return False
+            connection.settimeout(0.05)
+            try:
+                return connection.recv(1) == b""
+            except (ssl.SSLWantReadError, socket.timeout, BlockingIOError):
+                return False
+            finally:
+                connection.settimeout(STALL_LIMIT)
+        except (OSError, ValueError):
+            return True
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, status, body=None):
+        data = json.dumps(body).encode() if body is not None else b""
+        self.send_response(status)
+        if data:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def parts(self):
+        parts = urllib.parse.urlsplit(self.path)
+        return parts.path, {key: values[0] for key, values in urllib.parse.parse_qs(parts.query).items()}
+
+    def json_body(self):
+        raw = b"".join(read_body(self.rfile, self.headers))
+        return json.loads(raw) if raw else {}
+
+    def do_GET(self):
+        path, _ = self.parts()
+        if path == API + "/info":
+            return self.reply(200, self.server.state.info())
+        self.reply(404, {"message": "not found"})
+
+    def do_POST(self):
+        path, query = self.parts()
+        routes = {API + "/register": self.register, API + "/prepare-upload": self.prepare_upload,
+                  API + "/upload": self.upload, API + "/cancel": self.cancel}
+        if path not in routes:
+            return self.reply(404, {"message": "not found"})
+        try:
+            return routes[path](query)
+        except Exception as error:
+            log("http", path, error)
+            return self.reply(500, {"message": str(error)})
+
+    def register(self, query):
+        self.server.discovery.see(self.json_body(), self.client_address[0])
+        return self.reply(200, self.server.state.info())
+
+    def prepare_upload(self, query):
+        status, body = self.server.receiver.prepare(self.json_body(), self.client_address[0], gone=self.gone)
+        return self.reply(status, body)
+
+    def upload(self, query):
+        return self.reply(self.server.receiver.upload(query, self.rfile, self.headers))
+
+    def cancel(self, query):
+        self.server.receiver.cancel(query.get("sessionId", ""))
+        return self.reply(200)
+
+
+class PeerHttpServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, state, discovery, receiver):
+        super().__init__(("0.0.0.0", PORT), PeerRequestHandler)
+        self.state = state
+        self.discovery = discovery
+        self.receiver = receiver
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERT, KEY)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+
+
+class Peer:
+    def __init__(self):
+        self.state = PeerState()
+        self.notifier = Notifier()
+        self.discovery = Discovery(self.state)
+        self.sender = Sender(self.state, self.discovery, self.notifier)
+        self.receiver = Receiver(self.state, self.discovery, self.notifier)
+        self.discovery.on_lost = self.receiver.sender_lost
+        self.control = ControlServer(self.state, self.discovery, self.sender, self.receiver, self.notifier)
+
+    def run(self):
+        self.state.ips = local_ips()
+        self.state.refresh_recent()
+        for target in (self.state.write_forever, self.control.serve, self.discovery.listen, self.discovery.heartbeat,
+                       self.receiver.watchdog):
+            threading.Thread(target=target, daemon=True).start()
+        self.state.touch()
+        log("localsend-panel: %s on port %d, saving to %s" % (self.state.prefs["alias"], PORT, self.state.prefs["destination"]))
+        PeerHttpServer(self.state, self.discovery, self.receiver).serve_forever()
+
+
+def ctl(message, timeout=10):
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        client.connect(SOCK)
+    except OSError:
+        print("localsend-panel: the service isn't running (systemctl --user start localsend-panel)", file=sys.stderr)
+        sys.exit(2)
+    client.sendall((json.dumps(message) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = client.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    reply = json.loads(data or b"{}")
+    if not reply.get("ok", False):
+        print("localsend-panel: " + str(reply.get("error", "failed")), file=sys.stderr)
+        sys.exit(1)
+    return reply
+
+
+def split_target(args):
+    if "--to" not in args:
+        return None, args
+    index = args.index("--to")
+    return (args[index + 1] if index + 1 < len(args) else None), args[:index] + args[index + 2:]
+
+
+def main(argv):
+    if not argv:
+        sys.exit(USAGE)
+    command = argv[0]
+    target, rest = split_target(argv[1:])
+    if command == "status":
+        print(json.dumps(read_json(STATE_FILE, {}), indent=1))
+    elif command in CLIENT_COMMANDS:
+        ctl({"cmd": command, "to": target})
+    elif command == "send":
+        if not rest:
+            sys.exit("localsend-panel send: name files or folders to send")
+        ctl({"cmd": "send", "to": target, "paths": [os.path.abspath(path) for path in rest]})
+    elif command == "text":
+        ctl({"cmd": "text", "to": target, "text": sys.stdin.read() if rest == ["-"] else " ".join(rest)})
+    elif command == "answer" and len(rest) == 2:
+        ctl({"cmd": "answer", "id": rest[0], "action": rest[1]})
+    elif command == "receive" and rest and rest[0] in ("on", "off"):
+        ctl({"cmd": "receive", "on": rest[0] == "on"})
+    elif command == "serve":
+        Peer().run()
+    else:
+        print(USAGE)
+        sys.exit(0 if command in HELP else 1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

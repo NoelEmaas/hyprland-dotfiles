@@ -1,0 +1,34 @@
+#!/bin/bash
+# Usage: greeter [USER] (run by greetd as the greeter user)
+set -euo pipefail
+
+data=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+first_person() {
+  getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1; exit }'
+}
+
+keyboard() {
+  local key value
+  [[ -r /etc/vconsole.conf ]] || return 0
+  while IFS='=' read -r key value; do
+    value=${value//\"/}
+    case $key in
+      XKBLAYOUT) export GREETER_XKB_LAYOUT=$value ;;
+      XKBVARIANT) export GREETER_XKB_VARIANT=$value ;;
+    esac
+  done </etc/vconsole.conf
+}
+
+user=${1:-}
+if [[ -z $user ]] || ! getent passwd "$user" >/dev/null; then
+  user=$(first_person)
+fi
+
+export GREETER_USER=$user GREETER_DATA=$data
+keyboard
+
+runtime=${XDG_RUNTIME_DIR:-/tmp/greeter-$UID}
+export XDG_CACHE_HOME=$runtime/cache XDG_STATE_HOME=$runtime/state XDG_DATA_HOME=$runtime/data
+
+exec systemd-cat --identifier=greeter Hyprland --config "$data/greeter.lua"

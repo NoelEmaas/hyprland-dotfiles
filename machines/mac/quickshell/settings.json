@@ -1,0 +1,9 @@
+{
+  "notch": { "width": 300 },
+  "clock": { "compact": true },
+  "session": { "hidden": ["logout"] },
+  "bar": {
+    "center": ["music", "notch", "weather"],
+    "right": ["audio", "monitor", "network", "bluetooth", "bell", "power", "clock", "profile"]
+  }
+}

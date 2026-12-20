@@ -1,0 +1,68 @@
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .config/quickshell/**
+      - .config/themes/**
+      - machines/*/quickshell/**
+      - scripts/theme-set.sh
+      - scripts/lib/*.sh
+      - .github/preview/**
+      - .github/workflows/site.yml
+      - docs/**
+      - site/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git libcap sway quickshell qt6-svg qt6-declarative qt6-wayland mesa \
+            imagemagick jq python python-gobject python-markdown libnotify dbus inter-font ttf-jetbrains-mono ttf-dejavu
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Let sway start without privileges
+        run: setcap -r /usr/bin/sway
+
+      - name: Render screenshots
+        run: |
+          useradd --create-home renderer
+          install -d -o renderer screenshots
+          runuser -u renderer -- .github/preview/run.sh
+
+      - name: Build site
+        run: python site/build.py --out _site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,23 @@
+#!/bin/bash
+# usage: hyprctl <binds|devices|monitors> -j  demo stand-in; every other request is a silent no-op
+set -euo pipefail
+
+binds() {
+  jq -n '[
+    [64, "Return", "Terminal"], [65, "Return", "Browser"], [65, "F", "File manager"],
+    [64, "space", "Launcher"], [65, "V", "Clipboard"], [64, "grave", "Workspace overview"],
+    [64, "Escape", "Lock, sleep, restart or shut down"], [68, "L", "Lock"],
+    [8, "Tab", "Next window"], [9, "Tab", "Previous window"],
+    [65, "S", "Screenshot an area"], [0, "Print", "Screenshot"], [64, "Print", "Color picker"],
+    [68, "N", "Toggle night light"], [64, "Q", "Close window"], [64, "T", "Toggle floating"],
+    [64, "F", "Full screen"], [64, "Tab", "Next workspace"], [64, "K", "Key bindings"]
+  ] | map({ locked: false, mouse: false, release: false, repeat: false, longPress: false, non_consuming: false,
+    has_description: true, modmask: .[0], submap: "", key: .[1], keycode: 0, catch_all: false,
+    description: .[2], dispatcher: "exec", arg: "" })'
+}
+
+case "${1:-}" in
+  binds) binds ;;
+  devices) echo '{"mice":[],"keyboards":[{"name":"demo-keyboard","main":true,"layout":"us","active_keymap":"English (US)"}]}' ;;
+  monitors) echo '[]' ;;
+esac

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice Writer
+GenericName=Word Processor
+Comment=Create and edit text and graphics in letters, reports, documents and Web pages
+Exec=libreoffice --writer %U
+Icon=libreoffice-writer
+Terminal=false
+Keywords=Text;Letter;Document;

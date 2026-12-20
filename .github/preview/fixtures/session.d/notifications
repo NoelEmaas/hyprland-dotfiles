@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+
+state="$XDG_STATE_HOME/notifications"
+now="$(date +%s)"
+mkdir -p "$state"
+rm -f "$state/live.json" "$state/history.json"
+
+jq -n --argjson now "$now" --argjson midnight "$(date -d 'today 00:00' +%s)" '
+  def note($key; $app; $icon; $summary; $body; $ts):
+    { key: $key, app: $app, appIcon: $icon, summary: $summary, body: $body, urgency: 1,
+      ts: $ts, closed_ts: ($now - 60), closed_reason: "expired" };
+  [ note("h1"; "Steam"; "steam"; "Download complete"; "Hollow Ridge is ready to play"; $now - 5400),
+    note("h2"; "Zoom"; "zoom"; "Meeting ended"; "Weekly sync · 42 min"; $midnight - 7300) ]
+' >"$state/history.json"
+
+owned() {
+  grep -q 'boolean true' <<<"$(dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus.NameHasOwner string:org.freedesktop.Notifications 2>/dev/null)"
+}
+
+for _ in $(seq 100); do
+  owned && break
+  sleep 0.05
+done
+
+send() {
+  notify-send "$@"
+  sleep 0.12
+}
+
+send -a Docker -i docker "Container crashed" "postgres exited unexpectedly and is restarting"
+send -a Docker -i docker "Container crashed" "redis exited unexpectedly and is restarting"
+send -a Disks -i org.gnome.DiskUtility -u critical "Backup failed" "Couldn't reach the backup drive. Last good backup was 3 days ago."
+send -a Slack -i slack "Maya Chen" "Pushed the new onboarding mocks, can you take a look before standup?"
+send -a Slack -i slack "Maya Chen" "Also, the icon set is in the shared folder"
+send -a Signal -i signal-desktop "Jordan" "Dinner still on for 8? I booked the place by the river."
